@@ -190,11 +190,41 @@ pub(super) fn locate_unique_centers(
         .collect())
 }
 
+pub(super) const DEFAULT_ACTIVATE_SETTLE_MS: u64 = 150;
+pub(super) const MAX_ACTIVATE_SETTLE_MS: u64 = 1000;
+const ACTIVATE_SETTLE_POLL_MS: u64 = 20;
+
+/// Returns true only in strict pointer mode (`!allow_hover`) when readback after `post_move`
+/// drifted by at most 1 px (Chebyshev) and neither the target nor the observed point is an
+/// active fail-safe corner.
+pub(super) fn should_realign_pointer(
+    strict: bool,
+    expected: Point,
+    actual: Point,
+    failsafe_enabled: bool,
+    failsafe_points: &[Point],
+) -> bool {
+    if !strict || actual == expected {
+        return false;
+    }
+    let is_failsafe = |pt: Point| failsafe_enabled && failsafe_points.contains(&pt);
+    if is_failsafe(expected) || is_failsafe(actual) {
+        return false;
+    }
+    actual
+        .x
+        .abs_diff(expected.x)
+        .max(actual.y.abs_diff(expected.y))
+        <= 1
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_pointer_at(
     gui: &mut AutoGui,
     display: Option<&Display>,
     point: Point,
     scroll: Option<(i32, bool)>,
+    allow_hover: bool,
     pre_move: impl FnOnce(&mut AutoGui) -> Result<()>,
     post_move: impl FnOnce(&mut AutoGui) -> Result<()>,
     check: &dyn Fn() -> Result<()>,
@@ -206,10 +236,37 @@ pub(super) fn send_pointer_at(
         post_move(guard.gui())?;
         let actual = guard.gui().position()?;
         if actual != point {
-            eprintln!("autogui pointer readback: expected={point:?}, actual={actual:?}");
-            return Err(Error::InvalidArgument(
-                "cursor moved before input; capture again",
-            ));
+            let can_realign = {
+                let settings = guard.gui().settings();
+                should_realign_pointer(
+                    !allow_hover,
+                    point,
+                    actual,
+                    settings.failsafe,
+                    &settings.failsafe_points,
+                )
+            };
+            if can_realign {
+                check()?;
+                if let Some(display) = display {
+                    guard.gui().move_to_display(display, point)?;
+                } else {
+                    guard.gui().move_to_xy(point.x, point.y)?;
+                }
+                check()?;
+                let reread = guard.gui().position()?;
+                if reread != point {
+                    eprintln!("autogui pointer readback: expected={point:?}, actual={reread:?}");
+                    return Err(Error::InvalidArgument(
+                        "cursor moved before input; capture again",
+                    ));
+                }
+            } else {
+                eprintln!("autogui pointer readback: expected={point:?}, actual={actual:?}");
+                return Err(Error::InvalidArgument(
+                    "cursor moved before input; capture again",
+                ));
+            }
         }
     }
     match scroll {
@@ -246,6 +303,14 @@ struct List {
 struct Target {
     target: String,
     display: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Observe {
+    pub target: String,
+    pub display: Option<String>,
+    #[serde(default)]
+    pub ensure_foreground: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,6 +428,54 @@ pub(crate) struct Session {
     decisions: decision::State,
 }
 
+/// Polls capture frames until two consecutive samples match (`allow_caret_drift = true`, no
+/// protected points) with stable window/region geometry, or until `settle_cap` elapses.
+fn poll_settled_frame<F>(
+    settle_cap: Duration,
+    poll_interval: Duration,
+    check: &dyn Fn() -> Result<()>,
+    mut sample: F,
+) -> Result<(Rect, Rect, Screenshot)>
+where
+    F: FnMut() -> Result<(Rect, Rect, Screenshot, Rect)>,
+{
+    check()?;
+    if settle_cap.is_zero() {
+        let (bounds, region, frame, bounds_after) = sample()?;
+        if bounds != bounds_after {
+            return Err(Error::InvalidArgument("window moved during capture; retry"));
+        }
+        return Ok((bounds, region, frame));
+    }
+    let start = Instant::now();
+    let mut previous: Option<(Rect, Rect, Screenshot)> = None;
+    loop {
+        check()?;
+        let (bounds, region, frame, bounds_after) = sample()?;
+        let stable_bounds = bounds == bounds_after;
+        if stable_bounds
+            && let Some((prev_bounds, prev_region, prev_frame)) = &previous
+            && *prev_bounds == bounds
+            && *prev_region == region
+            && input::frames_match_with_tolerance(prev_frame, &frame, &[], true)
+        {
+            return Ok((bounds, region, frame));
+        }
+        if start.elapsed() >= settle_cap {
+            if !stable_bounds {
+                return Err(Error::InvalidArgument("window moved during capture; retry"));
+            }
+            return Ok((bounds, region, frame));
+        }
+        previous = stable_bounds.then_some((bounds, region, frame));
+        check()?;
+        let sleep_for = poll_interval.min(settle_cap.saturating_sub(start.elapsed()));
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
+    }
+}
+
 impl Session {
     fn gui(&mut self) -> Result<&mut AutoGui> {
         if !cfg!(windows) {
@@ -399,28 +512,24 @@ impl Session {
         target: &str,
         display_key: Option<&str>,
         activate: bool,
+        activate_settle_ms: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<CaptureProof> {
         let display = display_key.map(|key| self.display(key)).transpose()?;
         let window = self.target(target)?;
         check()?;
-        if activate {
+        let was_foreground = window.is_active()? && !window.is_minimized()?;
+        let need_settle = activate && !was_foreground;
+        if need_settle {
             window.activate()?;
         }
         active(&window)?;
-        let bounds = window.box_rect()?;
         check()?;
-        let (region, frame) = if activate {
-            let region = screen_region(self.gui()?, &window, display.as_ref())?;
-            if i64::from(region.width) * i64::from(region.height) > 16_777_216 {
-                return Err(Error::InvalidArgument(
-                    "capture exceeds 16 megapixels; resize window",
-                ));
-            }
-            let frame = capture_region(self.gui()?, display.as_ref(), region)?;
-            (region, frame)
-        } else {
-            let gui = self.gui()?;
+        let gui = self.gui()?;
+        let mut capture_sample = || -> Result<(Rect, Rect, Screenshot, Rect)> {
+            check()?;
+            active(&window)?;
+            let bounds = window.box_rect()?;
             let mut guard = super::PauseGuard::zero(gui);
             let region = screen_region(guard.gui(), &window, display.as_ref())?;
             if i64::from(region.width) * i64::from(region.height) > 16_777_216 {
@@ -429,13 +538,22 @@ impl Session {
                 ));
             }
             let frame = capture_region(guard.gui(), display.as_ref(), region)?;
-            (region, frame)
+            active(&window)?;
+            let bounds_after = window.box_rect()?;
+            check()?;
+            Ok((bounds, region, frame, bounds_after))
         };
-        active(&window)?;
-        if bounds != window.box_rect()? {
-            return Err(Error::InvalidArgument("window moved during capture; retry"));
-        }
-        check()?;
+        let settle_cap = if need_settle {
+            Duration::from_millis(activate_settle_ms)
+        } else {
+            Duration::ZERO
+        };
+        let (bounds, region, frame) = poll_settled_frame(
+            settle_cap,
+            Duration::from_millis(ACTIVATE_SETTLE_POLL_MS),
+            check,
+            &mut capture_sample,
+        )?;
         self.capture_generation = self
             .capture_generation
             .checked_add(1)
@@ -449,6 +567,26 @@ impl Session {
             frame,
             taken: Instant::now(),
         })
+    }
+    pub(super) fn capture_proof_response(
+        &mut self,
+        target: &str,
+        display_key: Option<&str>,
+        activate: bool,
+        activate_settle_ms: u64,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let proof =
+            self.acquire_capture_proof(target, display_key, activate, activate_settle_ms, check)?;
+        let output = png(
+            &proof.frame,
+            json!({"target":proof.target,"display":proof.display,"region":rect(proof.region),"coordinates":"windows desktop physical pixels","capture_id":proof.id,"pointer_coordinates":"image-relative pixels; origin at captured image top-left","expires_in_seconds":60,"single_use":true}),
+        )?;
+        self.capture = Some(CaptureProof {
+            taken: Instant::now(),
+            ..proof
+        });
+        Ok(output)
     }
     pub(crate) fn call(
         &mut self,
@@ -597,22 +735,20 @@ impl Session {
                 }
             }
             "capture" | "observe" => {
-                let a: Target = decode(args)?;
-                let proof = self.acquire_capture_proof(
-                    &a.target,
-                    a.display.as_deref(),
-                    name == "capture",
+                let (target, display, activate) = if name == "capture" {
+                    let a: Target = decode(args)?;
+                    (a.target, a.display, true)
+                } else {
+                    let a: Observe = decode(args)?;
+                    (a.target, a.display, a.ensure_foreground)
+                };
+                self.capture_proof_response(
+                    &target,
+                    display.as_deref(),
+                    activate,
+                    DEFAULT_ACTIVATE_SETTLE_MS,
                     check,
-                )?;
-                let output = png(
-                    &proof.frame,
-                    json!({"target":proof.target,"display":proof.display,"region":rect(proof.region),"coordinates":"windows desktop physical pixels","capture_id":proof.id,"pointer_coordinates":"image-relative pixels; origin at captured image top-left","expires_in_seconds":60,"single_use":true}),
-                )?;
-                self.capture = Some(CaptureProof {
-                    taken: Instant::now(),
-                    ..proof
-                });
-                Ok(output)
+                )
             }
             "click_at" | "scroll" | "click_at_decision" | "scroll_decision" => {
                 let proof = self.capture.take().ok_or(Error::InvalidArgument(
@@ -680,6 +816,7 @@ impl Session {
                     display.as_ref(),
                     point,
                     scroll,
+                    allow_hover,
                     |gui| proof.verify(gui, &window, display.as_ref(), point, check),
                     |gui| {
                         if allow_hover {
@@ -1054,5 +1191,245 @@ mod tests {
             encode_decision_png_base64(&extra_pixels, 1280),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn should_realign_pointer_rules_and_fake_backend_dispatch() {
+        let corners = [
+            Point::new(0, 0),
+            Point::new(1919, 0),
+            Point::new(0, 1079),
+            Point::new(1919, 1079),
+        ];
+        let target = Point::new(50, 50);
+
+        // Exact match never needs realignment.
+        assert!(!should_realign_pointer(
+            true, target, target, true, &corners
+        ));
+        // Non-strict (allow_hover=true) never realigns.
+        assert!(!should_realign_pointer(
+            false,
+            target,
+            Point::new(51, 50),
+            true,
+            &corners
+        ));
+        // Strict mode realigns within Chebyshev distance <= 1 (orthogonal and diagonal).
+        for actual in [
+            Point::new(51, 50),
+            Point::new(49, 50),
+            Point::new(50, 51),
+            Point::new(50, 49),
+            Point::new(51, 51),
+            Point::new(49, 49),
+        ] {
+            assert!(
+                should_realign_pointer(true, target, actual, true, &corners),
+                "expected realign for {actual:?}"
+            );
+        }
+        // Reject > 1 px Chebyshev drift and extreme coordinates without overflow.
+        for actual in [
+            Point::new(52, 50),
+            Point::new(50, 52),
+            Point::new(48, 49),
+            Point::new(i32::MAX, 0),
+        ] {
+            assert!(
+                !should_realign_pointer(true, target, actual, true, &corners),
+                "unexpected realign for {actual:?}"
+            );
+        }
+        // Fail-safe corners must block realignment when failsafe is enabled.
+        assert!(!should_realign_pointer(
+            true,
+            Point::new(1, 1),
+            Point::new(0, 0),
+            true,
+            &corners
+        ));
+        assert!(!should_realign_pointer(
+            true,
+            Point::new(0, 0),
+            Point::new(1, 1),
+            true,
+            &corners
+        ));
+        // When failsafe is disabled, corner points are ordinary coordinates.
+        assert!(should_realign_pointer(
+            true,
+            Point::new(1, 1),
+            Point::new(0, 0),
+            false,
+            &corners
+        ));
+
+        // End-to-end strict mode with FakeBackend: 1px drift during post_move re-issues one
+        // absolute move and clicks once without retrying the click.
+        let fake = FakeBackend::new(200, 200);
+        let events = fake.shared_events();
+        let mut gui = AutoGui::with_fake(fake);
+        gui.settings_mut().pause = Duration::ZERO;
+        send_pointer_at(
+            &mut gui,
+            None,
+            Point::new(50, 50),
+            None,
+            false,
+            |_| Ok(()),
+            |g| g.move_to_xy(51, 51),
+            &|| Ok(()),
+        )
+        .unwrap();
+        let log = events.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "move 50,50",
+                "move 51,51",
+                "move 50,50",
+                "button Left down",
+                "button Left up",
+            ]
+        );
+
+        // In allow_hover=true mode, 1px drift does not realign and never clicks.
+        let fake = FakeBackend::new(200, 200);
+        let events = fake.shared_events();
+        let mut gui = AutoGui::with_fake(fake);
+        gui.settings_mut().pause = Duration::ZERO;
+        let err = send_pointer_at(
+            &mut gui,
+            None,
+            Point::new(50, 50),
+            None,
+            true,
+            |_| Ok(()),
+            |g| g.move_to_xy(51, 50),
+            &|| Ok(()),
+        );
+        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log, vec!["move 50,50", "move 51,50"]);
+    }
+
+    #[test]
+    fn poll_settled_frame_matches_consecutive_or_stops_at_cap() {
+        let bounds = Rect::new(0, 0, 100, 80);
+        let frame_a = Screenshot::solid(100, 80, autogui::Rgb::new(10, 10, 10));
+        let mut frame_a_caret = frame_a.clone();
+        frame_a_caret.pixels[0] = 250; // 1 px caret blink <= 64 budget
+        let frame_b = Screenshot::solid(100, 80, autogui::Rgb::new(200, 10, 10));
+
+        // 1. Settles immediately on 2 consecutive matching frames (tolerating caret drift).
+        let mut calls = 0usize;
+        let frames = [&frame_b, &frame_a, &frame_a_caret];
+        let (out_bounds, _, out_frame) = poll_settled_frame(
+            Duration::from_millis(500),
+            Duration::from_millis(1),
+            &|| Ok(()),
+            || {
+                let f = frames[calls].clone();
+                calls += 1;
+                Ok((bounds, bounds, f, bounds))
+            },
+        )
+        .unwrap();
+        assert_eq!(out_bounds, bounds);
+        assert_eq!(calls, 3);
+        assert_eq!(out_frame, frame_a_caret);
+
+        // 2. Cap elapses when every frame differs and returns the final sample.
+        let mut cap_calls = 0usize;
+        let (_, _, last) = poll_settled_frame(
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+            &|| Ok(()),
+            || {
+                cap_calls += 1;
+                let shade = (cap_calls as u8).saturating_mul(20);
+                Ok((
+                    bounds,
+                    bounds,
+                    Screenshot::solid(100, 80, autogui::Rgb::new(shade, shade, shade)),
+                    bounds,
+                ))
+            },
+        )
+        .unwrap();
+        assert!(cap_calls >= 2);
+        assert_eq!(last.pixels[0], (cap_calls as u8).saturating_mul(20));
+
+        // 3. Zero settle cap samples once and skips polling.
+        let mut zero_calls = 0usize;
+        let (_, _, single) = poll_settled_frame(
+            Duration::ZERO,
+            Duration::from_millis(20),
+            &|| Ok(()),
+            || {
+                zero_calls += 1;
+                Ok((bounds, bounds, frame_a.clone(), bounds))
+            },
+        )
+        .unwrap();
+        assert_eq!(zero_calls, 1);
+        assert_eq!(single, frame_a);
+
+        // 4. Cancellation aborts immediately.
+        let cancelled = poll_settled_frame(
+            Duration::from_millis(150),
+            Duration::from_millis(20),
+            &|| Err(Error::Input("cancelled".into())),
+            || unreachable!("sample must not run after cancellation"),
+        );
+        assert!(matches!(cancelled, Err(Error::Input(_))));
+
+        // 5. Unstable bounds on final frame still reports window movement error.
+        let moved = poll_settled_frame(
+            Duration::ZERO,
+            Duration::from_millis(20),
+            &|| Ok(()),
+            || Ok((bounds, bounds, frame_a.clone(), Rect::new(5, 5, 100, 80))),
+        );
+        assert!(matches!(moved, Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn observe_ensure_foreground_schema_decoding_and_deny_unknown_fields() {
+        let minimal: Observe = decode(json!({"target":"w1"})).unwrap();
+        assert_eq!(minimal.target, "w1");
+        assert!(minimal.display.is_none());
+        assert!(!minimal.ensure_foreground);
+
+        let full: Observe = decode(json!({
+            "target": "w1",
+            "display": "d1",
+            "ensure_foreground": true
+        }))
+        .unwrap();
+        assert_eq!(full.display.as_deref(), Some("d1"));
+        assert!(full.ensure_foreground);
+
+        for bad in [
+            json!({"target":"w1","ensure_foreground":"yes"}),
+            json!({"target":"w1","extra":true}),
+            json!({"target":"w1","ensure_foreground":false,"extra":1}),
+        ] {
+            assert!(decode::<Observe>(bad).is_err());
+        }
+
+        // Native capture keeps rejecting ensure_foreground as an unknown field and still clears capture.
+        let mut s = session();
+        assert!(
+            s.call(
+                "capture",
+                json!({"target":"w1-0","ensure_foreground":true}),
+                &|| Ok(())
+            )
+            .is_err()
+        );
+        assert!(s.capture.is_none());
+        assert!(s.gui.is_none());
     }
 }

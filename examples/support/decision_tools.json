@@ -1,7 +1,7 @@
 [
   {
     "name": "decision_observe",
-    "description": "Passively capture an already-active selected window and issue a fresh single-use capture_id. Never activates a background window. Use native capture for explicit initial activation. Invalidates prior decisions.",
+    "description": "Capture a selected window and issue a fresh single-use capture_id. Passively requires an already-active foreground window by default (ensure_foreground=false); set ensure_foreground=true to activate and settle a background window first. Invalidates prior decisions.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10,6 +10,10 @@
         },
         "display": {
           "type": "string"
+        },
+        "ensure_foreground": {
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [
@@ -469,6 +473,12 @@
         "activate": {
           "type": "boolean",
           "default": false
+        },
+        "activate_settle_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "default": 150
         },
         "goal": {
           "type": "string",
