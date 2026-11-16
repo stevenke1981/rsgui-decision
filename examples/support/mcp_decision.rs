@@ -255,6 +255,7 @@ struct SelectRequest {
     capture_id: Option<String>,
     #[serde(default)]
     activate: bool,
+    activate_settle_ms: Option<u64>,
     goal: String,
     candidates: Vec<SelectCandidate>,
     #[serde(default)]
@@ -502,6 +503,27 @@ fn observation_error(pending: &Pending, action: Value, error: &Error) -> Value {
         "action":action,"automatic_retry":false}).to_string()}]})
 }
 
+fn validate_activate_settle_ms(
+    activate_settle_ms: Option<u64>,
+    has_capture_id: bool,
+) -> Result<u64> {
+    if let Some(settle_ms) = activate_settle_ms {
+        if settle_ms > super::MAX_ACTIVATE_SETTLE_MS {
+            return Err(Error::InvalidArgument(
+                "activate_settle_ms must be 0..=1000 milliseconds",
+            ));
+        }
+        if has_capture_id {
+            return Err(Error::InvalidArgument(
+                "activate_settle_ms cannot be combined with an existing capture_id",
+            ));
+        }
+        Ok(settle_ms)
+    } else {
+        Ok(super::DEFAULT_ACTIVATE_SETTLE_MS)
+    }
+}
+
 impl Session {
     pub(super) fn decision_call(
         &mut self,
@@ -543,7 +565,16 @@ impl Session {
                     "scope":"bounded GUI decisions; auto prioritizes Gemini Decision 1 when available and falls back safely; local single-candidate mode is deterministic"})))
             }
             "decision_observe" => {
-                let out = self.call("observe", args, check)?;
+                self.decisions.pending = None;
+                self.capture = None;
+                let request: super::Observe = decode(args)?;
+                let out = self.capture_proof_response(
+                    &request.target,
+                    request.display.as_deref(),
+                    request.ensure_foreground,
+                    super::DEFAULT_ACTIVATE_SETTLE_MS,
+                    check,
+                )?;
                 let _ = self.decision_engine();
                 Ok(out)
             }
@@ -846,6 +877,8 @@ impl Session {
                 "activate cannot be combined with an existing capture_id",
             ));
         }
+        let activate_settle_ms =
+            validate_activate_settle_ms(request.activate_settle_ms, request.capture_id.is_some())?;
         validate_goal_and_confidence(
             &request.goal,
             request.candidates.len(),
@@ -950,6 +983,7 @@ impl Session {
                 &request.target,
                 request.display.as_deref(),
                 request.activate,
+                activate_settle_ms,
                 check,
             )?;
             for candidate in &request.candidates {
@@ -1344,6 +1378,7 @@ impl Session {
             display.as_ref(),
             point,
             scroll,
+            true,
             |gui| {
                 verify_follow_up_window(
                     gui,
@@ -2954,6 +2989,126 @@ mod tests {
             bad_machine
                 .step(synthetic_frame(frame_a, at(0)), at(0))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn activate_settle_ms_and_ensure_foreground_decision_validation() {
+        assert_eq!(validate_activate_settle_ms(None, false).unwrap(), 150);
+        assert_eq!(validate_activate_settle_ms(None, true).unwrap(), 150);
+        assert_eq!(validate_activate_settle_ms(Some(0), false).unwrap(), 0);
+        assert_eq!(
+            validate_activate_settle_ms(Some(1000), false).unwrap(),
+            1000
+        );
+        assert!(matches!(
+            validate_activate_settle_ms(Some(1001), false),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_activate_settle_ms(Some(150), true),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_activate_settle_ms(Some(0), true),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        // decision_select rejects out-of-range activate_settle_ms and capture_id+activate_settle_ms
+        // before consuming capture or opening the OS backend.
+        let mut session = Session {
+            capture: Some(proof()),
+            ..Default::default()
+        };
+        for bad in [
+            json!({"target":"w1","capture_id":"c1","activate_settle_ms":150,"goal":"g","candidates":[{"id":"a","description":"d","action":{"type":"hotkey","keys":["enter"]}}]}),
+            json!({"target":"w1","capture_id":"c1","activate_settle_ms":0,"goal":"g","candidates":[{"id":"a","description":"d","action":{"type":"hotkey","keys":["enter"]}}]}),
+            json!({"target":"w1","activate":true,"activate_settle_ms":1001,"goal":"g","candidates":[{"id":"a","description":"d","action":{"type":"hotkey","keys":["enter"]}}]}),
+            json!({"target":"w1","activate":true,"activate_settle_ms":-1,"goal":"g","candidates":[{"id":"a","description":"d","action":{"type":"hotkey","keys":["enter"]}}]}),
+        ] {
+            assert!(
+                session
+                    .decision_call("decision_select", bad, &|| Ok(()))
+                    .is_err()
+            );
+        }
+        assert!(session.capture.is_some());
+        assert!(session.gui.is_none());
+
+        // SelectRequest decoding accepts valid optional activate_settle_ms and rejects unknown fields.
+        let req: SelectRequest = decode(json!({
+            "target": "w1",
+            "activate": true,
+            "activate_settle_ms": 300,
+            "goal": "g",
+            "candidates": [{"id": "a", "description": "d", "action": {"type": "hotkey", "keys": ["enter"]}}]
+        }))
+        .unwrap();
+        assert_eq!(req.activate_settle_ms, Some(300));
+        assert!(decode::<SelectRequest>(json!({
+            "target": "w1",
+            "activate": true,
+            "activate_settle_ms": 300,
+            "unknown": true,
+            "goal": "g",
+            "candidates": [{"id": "a", "description": "d", "action": {"type": "hotkey", "keys": ["enter"]}}]
+        })).is_err());
+
+        // decision_observe fail-closed invalidation and unknown-field rejection with ensure_foreground.
+        session.decisions.pending = Some(Pending {
+            id: "d1".into(),
+            target: "w1".into(),
+            capture_id: "c1".into(),
+            candidate: GuiCandidate {
+                id: "a".into(),
+                description: "d".into(),
+                action: GuiAction::Hotkey {
+                    keys: vec!["enter".into()],
+                },
+            },
+        });
+        assert!(
+            session
+                .decision_call(
+                    "decision_observe",
+                    json!({"target":"w1","ensure_foreground":true,"extra":1}),
+                    &|| Ok(())
+                )
+                .is_err()
+        );
+        assert!(session.capture.is_none());
+        assert!(session.decisions.pending.is_none());
+        assert!(session.gui.is_none());
+
+        // Verify decision_tools.json includes ONLY the new schema properties on decision_observe and decision_select.
+        let defs: Vec<Value> = serde_json::from_str(include_str!("decision_tools.json")).unwrap();
+        let obs = defs
+            .iter()
+            .find(|d| d["name"] == "decision_observe")
+            .unwrap();
+        assert_eq!(
+            obs["inputSchema"]["properties"]["ensure_foreground"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            obs["inputSchema"]["properties"]["ensure_foreground"]["default"],
+            false
+        );
+        let sel = defs
+            .iter()
+            .find(|d| d["name"] == "decision_select")
+            .unwrap();
+        assert_eq!(
+            sel["inputSchema"]["properties"]["activate_settle_ms"]["minimum"],
+            0
+        );
+        assert_eq!(
+            sel["inputSchema"]["properties"]["activate_settle_ms"]["maximum"],
+            1000
+        );
+        assert_eq!(
+            sel["inputSchema"]["properties"]["activate_settle_ms"]["default"],
+            150
         );
     }
 }
