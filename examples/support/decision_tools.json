@@ -204,7 +204,7 @@
             "timeout_ms": {
               "type": "integer",
               "minimum": 50,
-              "maximum": 5000,
+              "maximum": 15000,
               "default": 1500
             },
             "stable_ms": {
@@ -226,6 +226,42 @@
             "allow_caret_drift": {
               "type": "boolean",
               "default": true
+            },
+            "watch_region": {
+              "type": "object",
+              "properties": {
+                "left": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "top": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "width": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "left",
+                "top",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "settle",
+                "change_then_settle"
+              ],
+              "default": "settle"
             }
           },
           "required": [],
@@ -411,7 +447,7 @@
             "timeout_ms": {
               "type": "integer",
               "minimum": 50,
-              "maximum": 5000,
+              "maximum": 15000,
               "default": 1500
             },
             "stable_ms": {
@@ -433,6 +469,42 @@
             "allow_caret_drift": {
               "type": "boolean",
               "default": true
+            },
+            "watch_region": {
+              "type": "object",
+              "properties": {
+                "left": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "top": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "width": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "left",
+                "top",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "settle",
+                "change_then_settle"
+              ],
+              "default": "settle"
             }
           },
           "required": [],
@@ -642,6 +714,10 @@
                     "minLength": 1,
                     "maxLength": 4096
                   },
+                  "clear_first": {
+                    "type": "boolean",
+                    "default": false
+                  },
                   "delay_ms": {
                     "type": "integer",
                     "minimum": 0,
@@ -816,7 +892,7 @@
             "timeout_ms": {
               "type": "integer",
               "minimum": 50,
-              "maximum": 5000,
+              "maximum": 15000,
               "default": 1500
             },
             "stable_ms": {
@@ -838,6 +914,42 @@
             "allow_caret_drift": {
               "type": "boolean",
               "default": true
+            },
+            "watch_region": {
+              "type": "object",
+              "properties": {
+                "left": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "top": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "width": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "height": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "left",
+                "top",
+                "width",
+                "height"
+              ],
+              "additionalProperties": false
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "settle",
+                "change_then_settle"
+              ],
+              "default": "settle"
             }
           },
           "required": [],
