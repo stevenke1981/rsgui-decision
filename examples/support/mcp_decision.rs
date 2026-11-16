@@ -91,6 +91,46 @@ fn default_confidence() -> f64 {
     0.85
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WaitMode {
+    #[default]
+    Settle,
+    ChangeThenSettle,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct WatchRegion {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+impl WatchRegion {
+    fn validate_for_frame(self, width: u32, height: u32) -> Result<(usize, usize, usize, usize)> {
+        if self.left < 0 || self.top < 0 || self.width <= 0 || self.height <= 0 {
+            return Err(Error::InvalidArgument(
+                "wait watch_region must have non-negative origin and positive size",
+            ));
+        }
+        let right = i64::from(self.left) + i64::from(self.width);
+        let bottom = i64::from(self.top) + i64::from(self.height);
+        if right > i64::from(width) || bottom > i64::from(height) {
+            return Err(Error::InvalidArgument(
+                "wait watch_region must lie within captured frame bounds",
+            ));
+        }
+        Ok((
+            self.left as usize,
+            self.top as usize,
+            self.width as usize,
+            self.height as usize,
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct WaitPolicy {
@@ -99,6 +139,8 @@ struct WaitPolicy {
     poll_ms: u64,
     allow_hover: bool,
     allow_caret_drift: bool,
+    watch_region: Option<WatchRegion>,
+    mode: WaitMode,
 }
 impl Default for WaitPolicy {
     fn default() -> Self {
@@ -108,19 +150,28 @@ impl Default for WaitPolicy {
             poll_ms: 25,
             allow_hover: true,
             allow_caret_drift: true,
+            watch_region: None,
+            mode: WaitMode::Settle,
         }
     }
 }
 impl WaitPolicy {
     fn validate(self) -> Result<Self> {
-        if !(50..=5000).contains(&self.timeout_ms)
+        if !(50..=15000).contains(&self.timeout_ms)
             || !(25..=1000).contains(&self.stable_ms)
             || !(5..=100).contains(&self.poll_ms)
             || self.poll_ms > self.stable_ms
             || self.stable_ms >= self.timeout_ms
         {
             return Err(Error::InvalidArgument(
-                "wait: timeout 50..5000, stable 25..1000, poll 5..100 milliseconds; poll <= stable < timeout",
+                "wait: timeout 50..15000, stable 25..1000, poll 5..100 milliseconds; poll <= stable < timeout",
+            ));
+        }
+        if let Some(region) = self.watch_region
+            && (region.left < 0 || region.top < 0 || region.width <= 0 || region.height <= 0)
+        {
+            return Err(Error::InvalidArgument(
+                "wait watch_region must have non-negative origin and positive size",
             ));
         }
         Ok(self)
@@ -162,6 +213,8 @@ struct SelectCandidate {
 enum FollowUpAction {
     TypeText {
         text: String,
+        #[serde(default)]
+        clear_first: bool,
         #[serde(default)]
         delay_ms: u64,
     },
@@ -1125,6 +1178,23 @@ impl Session {
         Ok(output)
     }
 
+    fn verify_follow_up_active_bounds(
+        &self,
+        target: &str,
+        expected_bounds: Rect,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Window> {
+        check()?;
+        let window = self.target(target)?;
+        active(&window)?;
+        if window.box_rect()? != expected_bounds {
+            return Err(Error::InvalidArgument(
+                "window moved during follow_up; inspect before retrying",
+            ));
+        }
+        Ok(window)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_follow_up_step(
         &mut self,
@@ -1137,15 +1207,32 @@ impl Session {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         sleep_checked(Duration::from_millis(step.delay_ms()), check)?;
-        let window = self.target(target)?;
-        active(&window)?;
-        if window.box_rect()? != expected_bounds {
-            return Err(Error::InvalidArgument(
-                "window moved during follow_up; inspect before retrying",
-            ));
-        }
+        let window = self.verify_follow_up_active_bounds(target, expected_bounds, check)?;
         match step {
-            FollowUpAction::TypeText { text, .. } => {
+            FollowUpAction::TypeText {
+                text, clear_first, ..
+            } => {
+                if *clear_first {
+                    for (idx, keys) in [
+                        ["escape"].as_slice(),
+                        ["ctrl", "a"].as_slice(),
+                        ["backspace"].as_slice(),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if idx > 0 {
+                            self.verify_follow_up_active_bounds(target, expected_bounds, check)?;
+                        }
+                        self.decisions.action_attempts += 1;
+                        self.call(
+                            "hotkey_passive",
+                            json!({"target": target, "keys": keys}),
+                            check,
+                        )?;
+                    }
+                    self.verify_follow_up_active_bounds(target, expected_bounds, check)?;
+                }
                 self.decisions.action_attempts += 1;
                 self.call(
                     "type_text_passive",
@@ -1376,12 +1463,13 @@ impl Session {
     ) -> Result<Value> {
         let observed = self.wait_for_frame(&pending.target, display.as_deref(), wait, check);
         match observed {
-            Ok((frame, settled, samples)) => Ok(self.finalize_observed_frame(
+            Ok((frame, settled, changed, samples)) => Ok(self.finalize_observed_frame(
                 pending,
                 display,
                 action,
                 frame,
                 settled,
+                changed,
                 samples,
                 return_image,
                 started,
@@ -1401,6 +1489,7 @@ impl Session {
         action: Value,
         frame: Frame,
         settled: bool,
+        changed: bool,
         samples: u64,
         return_image: bool,
         started: Instant,
@@ -1433,6 +1522,7 @@ impl Session {
             "input_sent": true,
             "image_omitted": !return_image,
             "outcome": if settled { "settled" } else { "timeout" },
+            "changed": changed,
             "task_success": "not_evaluated",
             "samples": samples,
             "latency_ms": started.elapsed().as_millis(),
@@ -1469,52 +1559,218 @@ impl Session {
         display: Option<&str>,
         policy: WaitPolicy,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Frame, bool, u64)> {
-        let start = Instant::now();
-        let timeout = Duration::from_millis(policy.timeout_ms);
-        let stable = Duration::from_millis(policy.stable_ms);
-        let mut unchanged_since = Instant::now();
-        let mut baseline: Option<Frame> = None;
-        let mut interval = policy.poll_ms;
-        let mut samples = 0;
+    ) -> Result<(Frame, bool, bool, u64)> {
+        let mut machine = FrameWaitMachine::new(policy, Instant::now());
         loop {
             let frame = self.passive_frame(target, display, check)?;
-            samples += 1;
-            let changed = baseline.as_ref().is_none_or(|anchor| {
-                anchor.bounds != frame.bounds
-                    || anchor.region != frame.region
-                    || !frames_match_with_tolerance(
-                        &anchor.pixels,
-                        &frame.pixels,
-                        &[],
-                        policy.allow_caret_drift,
-                    )
-            });
-            if changed {
-                unchanged_since = frame.taken;
-                interval = policy.poll_ms;
-                if start.elapsed() >= timeout {
-                    return Ok((frame, false, samples));
-                }
-                baseline = Some(frame);
-            } else {
-                if unchanged_since.elapsed() >= stable {
-                    return Ok((frame, true, samples));
-                }
-                if start.elapsed() >= timeout {
-                    return Ok((frame, false, samples));
+            match machine.step(frame, Instant::now())? {
+                WaitStep::Done {
+                    frame,
+                    settled,
+                    changed,
+                    samples,
+                } => return Ok((frame, settled, changed, samples)),
+                WaitStep::Continue { sleep_for } => {
+                    check()?;
+                    std::thread::sleep(sleep_for);
                 }
             }
-            check()?;
-            let remaining_stable = stable.saturating_sub(unchanged_since.elapsed());
-            let remaining_timeout = timeout.saturating_sub(start.elapsed());
-            std::thread::sleep(
-                Duration::from_millis(interval)
-                    .min(remaining_stable)
-                    .min(remaining_timeout),
-            );
-            interval = (interval * 2).min(100);
         }
+    }
+}
+
+fn crop_screenshot(frame: &Screenshot, region: WatchRegion) -> Result<Screenshot> {
+    let (left, top, width, height) = region.validate_for_frame(frame.width, frame.height)?;
+    let frame_row_bytes = (frame.width as usize)
+        .checked_mul(3)
+        .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
+    let expected_len = frame_row_bytes
+        .checked_mul(frame.height as usize)
+        .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
+    if frame.pixels.len() != expected_len {
+        return Err(Error::InvalidArgument(
+            "pixel buffer length does not match width*height*3",
+        ));
+    }
+    let crop_row_bytes = width * 3;
+    let mut pixels = Vec::with_capacity(crop_row_bytes * height);
+    let col_start = left * 3;
+    let col_end = col_start + crop_row_bytes;
+    for row in top..(top + height) {
+        let row_start = row * frame_row_bytes;
+        pixels.extend_from_slice(&frame.pixels[row_start + col_start..row_start + col_end]);
+    }
+    Screenshot::new(width as u32, height as u32, pixels)
+}
+
+fn frames_match_in_region(
+    expected: &Screenshot,
+    actual: &Screenshot,
+    watch_region: Option<WatchRegion>,
+    allow_caret_drift: bool,
+) -> Result<bool> {
+    if let Some(region) = watch_region {
+        let exp_crop = crop_screenshot(expected, region)?;
+        let act_crop = crop_screenshot(actual, region)?;
+        Ok(frames_match_with_tolerance(
+            &exp_crop,
+            &act_crop,
+            &[],
+            allow_caret_drift,
+        ))
+    } else {
+        Ok(frames_match_with_tolerance(
+            expected,
+            actual,
+            &[],
+            allow_caret_drift,
+        ))
+    }
+}
+
+enum WaitStep {
+    Continue {
+        sleep_for: Duration,
+    },
+    Done {
+        frame: Frame,
+        settled: bool,
+        changed: bool,
+        samples: u64,
+    },
+}
+
+struct FrameWaitMachine {
+    policy: WaitPolicy,
+    start: Instant,
+    timeout: Duration,
+    stable: Duration,
+    unchanged_since: Instant,
+    baseline: Option<Frame>,
+    interval: u64,
+    samples: u64,
+    saw_change: bool,
+}
+
+impl FrameWaitMachine {
+    fn new(policy: WaitPolicy, start: Instant) -> Self {
+        Self {
+            policy,
+            start,
+            timeout: Duration::from_millis(policy.timeout_ms),
+            stable: Duration::from_millis(policy.stable_ms),
+            unchanged_since: start,
+            baseline: None,
+            interval: policy.poll_ms,
+            samples: 0,
+            saw_change: false,
+        }
+    }
+
+    fn step(&mut self, frame: Frame, now: Instant) -> Result<WaitStep> {
+        self.samples += 1;
+        if let Some(region) = self.policy.watch_region {
+            region.validate_for_frame(frame.pixels.width, frame.pixels.height)?;
+        }
+        let differs = match self.baseline.as_ref() {
+            None => true,
+            Some(anchor) => {
+                anchor.bounds != frame.bounds
+                    || anchor.region != frame.region
+                    || !frames_match_in_region(
+                        &anchor.pixels,
+                        &frame.pixels,
+                        self.policy.watch_region,
+                        self.policy.allow_caret_drift,
+                    )?
+            }
+        };
+
+        let is_initial = self.baseline.is_none();
+        let waiting_for_initial_change =
+            self.policy.mode == WaitMode::ChangeThenSettle && !self.saw_change;
+
+        if is_initial {
+            self.unchanged_since = frame.taken;
+            self.interval = self.policy.poll_ms;
+            if now.saturating_duration_since(self.start) >= self.timeout {
+                return Ok(WaitStep::Done {
+                    frame,
+                    settled: false,
+                    changed: false,
+                    samples: self.samples,
+                });
+            }
+            self.baseline = Some(frame);
+        } else if waiting_for_initial_change {
+            if differs {
+                self.saw_change = true;
+                self.unchanged_since = frame.taken;
+                self.interval = self.policy.poll_ms;
+                if now.saturating_duration_since(self.start) >= self.timeout {
+                    return Ok(WaitStep::Done {
+                        frame,
+                        settled: false,
+                        changed: true,
+                        samples: self.samples,
+                    });
+                }
+                self.baseline = Some(frame);
+            } else if now.saturating_duration_since(self.start) >= self.timeout {
+                return Ok(WaitStep::Done {
+                    frame,
+                    settled: false,
+                    changed: false,
+                    samples: self.samples,
+                });
+            }
+        } else if differs {
+            self.saw_change = true;
+            self.unchanged_since = frame.taken;
+            self.interval = self.policy.poll_ms;
+            if now.saturating_duration_since(self.start) >= self.timeout {
+                return Ok(WaitStep::Done {
+                    frame,
+                    settled: false,
+                    changed: self.saw_change,
+                    samples: self.samples,
+                });
+            }
+            self.baseline = Some(frame);
+        } else {
+            if now.saturating_duration_since(self.unchanged_since) >= self.stable {
+                return Ok(WaitStep::Done {
+                    frame,
+                    settled: true,
+                    changed: self.saw_change,
+                    samples: self.samples,
+                });
+            }
+            if now.saturating_duration_since(self.start) >= self.timeout {
+                return Ok(WaitStep::Done {
+                    frame,
+                    settled: false,
+                    changed: self.saw_change,
+                    samples: self.samples,
+                });
+            }
+        }
+
+        let remaining_timeout = self
+            .timeout
+            .saturating_sub(now.saturating_duration_since(self.start));
+        let sleep_for = if self.policy.mode == WaitMode::ChangeThenSettle && !self.saw_change {
+            Duration::from_millis(self.interval).min(remaining_timeout)
+        } else {
+            let remaining_stable = self
+                .stable
+                .saturating_sub(now.saturating_duration_since(self.unchanged_since));
+            Duration::from_millis(self.interval)
+                .min(remaining_stable)
+                .min(remaining_timeout)
+        };
+        self.interval = (self.interval * 2).min(100);
+        Ok(WaitStep::Continue { sleep_for })
     }
 }
 
@@ -1918,6 +2174,7 @@ mod tests {
                 taken: Instant::now(),
             },
             true,
+            false,
             2,
             false,
             Instant::now(),
@@ -1926,6 +2183,7 @@ mod tests {
         let omitted_json: Value =
             serde_json::from_str(omitted["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(omitted_json["image_omitted"], true);
+        assert_eq!(omitted_json["changed"], false);
         assert_eq!(omitted_json["capture_id"], "c1");
         assert_eq!(session.capture.as_ref().unwrap().id, "c1");
 
@@ -1940,6 +2198,7 @@ mod tests {
                 taken: Instant::now(),
             },
             true,
+            true,
             2,
             true,
             Instant::now(),
@@ -1949,6 +2208,7 @@ mod tests {
         let included_json: Value =
             serde_json::from_str(included["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(included_json["image_omitted"], false);
+        assert_eq!(included_json["changed"], true);
         assert_eq!(included_json["capture_id"], "c2");
     }
 
@@ -2310,5 +2570,390 @@ mod tests {
         assert_eq!(cands[3].description, "Hotkey D");
         assert!(!cands[0].description.contains("25") && !cands[0].description.contains("35"));
         assert!(!cands[2].description.contains("80") && !cands[2].description.contains("90"));
+    }
+
+    fn synthetic_frame(pixels: Screenshot, taken: Instant) -> Frame {
+        Frame {
+            bounds: Rect::new(0, 0, pixels.width as i32, pixels.height as i32),
+            region: Rect::new(0, 0, pixels.width as i32, pixels.height as i32),
+            pixels,
+            taken,
+        }
+    }
+
+    fn paint_rect(
+        image: &mut Screenshot,
+        left: u32,
+        top: u32,
+        width: u32,
+        height: u32,
+        color: autogui::Rgb,
+    ) {
+        for y in top..(top + height) {
+            for x in left..(left + width) {
+                let idx = ((y * image.width + x) * 3) as usize;
+                image.pixels[idx] = color.r;
+                image.pixels[idx + 1] = color.g;
+                image.pixels[idx + 2] = color.b;
+            }
+        }
+    }
+
+    #[test]
+    fn wait_policy_15000_watch_region_mode_and_clear_first_decoding() {
+        let max_wait = WaitPolicy {
+            timeout_ms: 15000,
+            stable_ms: 1000,
+            poll_ms: 100,
+            watch_region: Some(WatchRegion {
+                left: 0,
+                top: 0,
+                width: 40,
+                height: 30,
+            }),
+            mode: WaitMode::ChangeThenSettle,
+            ..WaitPolicy::default()
+        };
+        assert!(max_wait.validate().is_ok());
+
+        assert!(
+            WaitPolicy {
+                timeout_ms: 15001,
+                ..WaitPolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            WaitPolicy {
+                watch_region: Some(WatchRegion {
+                    left: 0,
+                    top: 0,
+                    width: 0,
+                    height: 10,
+                }),
+                ..WaitPolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            WaitPolicy {
+                watch_region: Some(WatchRegion {
+                    left: -1,
+                    top: 0,
+                    width: 10,
+                    height: 10,
+                }),
+                ..WaitPolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let decoded: WaitPolicy = serde_json::from_value(json!({
+            "timeout_ms": 15000,
+            "mode": "change_then_settle",
+            "watch_region": {"left": 10, "top": 20, "width": 30, "height": 40}
+        }))
+        .unwrap();
+        assert_eq!(decoded.timeout_ms, 15000);
+        assert_eq!(decoded.mode, WaitMode::ChangeThenSettle);
+        assert_eq!(
+            decoded.watch_region,
+            Some(WatchRegion {
+                left: 10,
+                top: 20,
+                width: 30,
+                height: 40
+            })
+        );
+        assert!(
+            serde_json::from_value::<WaitPolicy>(json!({
+                "mode": "unknown_mode"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<WaitPolicy>(json!({
+                "watch_region": {"left": 0, "top": 0, "width": 10, "height": 10, "extra": 1}
+            }))
+            .is_err()
+        );
+
+        let default_type: FollowUpAction =
+            serde_json::from_value(json!({"type": "type_text", "text": "hello"})).unwrap();
+        assert!(matches!(
+            default_type,
+            FollowUpAction::TypeText {
+                clear_first: false,
+                delay_ms: 0,
+                ..
+            }
+        ));
+        let cleared_type: FollowUpAction = serde_json::from_value(json!({
+            "type": "type_text",
+            "text": "hello",
+            "clear_first": true,
+            "delay_ms": 50
+        }))
+        .unwrap();
+        assert!(matches!(
+            cleared_type,
+            FollowUpAction::TypeText {
+                clear_first: true,
+                delay_ms: 50,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_value::<FollowUpAction>(json!({
+                "type": "type_text",
+                "text": "hello",
+                "clear_first": true,
+                "unknown": 1
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crop_and_compare_watch_region_helpers() {
+        let base = Screenshot::solid(80, 60, autogui::Rgb::new(10, 10, 10));
+        let mut outside_diff = base.clone();
+        paint_rect(
+            &mut outside_diff,
+            0,
+            0,
+            20,
+            20,
+            autogui::Rgb::new(250, 10, 10),
+        );
+
+        let mut inside_diff = base.clone();
+        paint_rect(
+            &mut inside_diff,
+            35,
+            25,
+            20,
+            20,
+            autogui::Rgb::new(10, 250, 10),
+        );
+
+        let roi = WatchRegion {
+            left: 30,
+            top: 20,
+            width: 30,
+            height: 30,
+        };
+        assert!(frames_match_in_region(&base, &outside_diff, Some(roi), false).unwrap());
+        assert!(!frames_match_in_region(&base, &inside_diff, Some(roi), false).unwrap());
+
+        let cropped = crop_screenshot(&inside_diff, roi).unwrap();
+        assert_eq!(cropped.width, 30);
+        assert_eq!(cropped.height, 30);
+        let center_idx = ((5 * 30 + 5) * 3) as usize;
+        assert_eq!(&cropped.pixels[center_idx..center_idx + 3], &[10, 250, 10]);
+
+        let out_of_bounds = WatchRegion {
+            left: 60,
+            top: 20,
+            width: 21,
+            height: 20,
+        };
+        assert!(crop_screenshot(&base, out_of_bounds).is_err());
+        assert!(
+            frames_match_in_region(
+                &base,
+                &outside_diff,
+                Some(WatchRegion {
+                    left: 0,
+                    top: 0,
+                    width: 80,
+                    height: 61,
+                }),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn frame_wait_machine_settle_and_change_then_settle() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        let roi = WatchRegion {
+            left: 20,
+            top: 20,
+            width: 40,
+            height: 30,
+        };
+        let frame_a = Screenshot::solid(100, 80, autogui::Rgb::new(10, 10, 10));
+        let mut frame_a_outside = frame_a.clone();
+        paint_rect(
+            &mut frame_a_outside,
+            0,
+            0,
+            15,
+            15,
+            autogui::Rgb::new(200, 50, 50),
+        );
+        let mut frame_b = frame_a.clone();
+        paint_rect(&mut frame_b, 25, 25, 20, 15, autogui::Rgb::new(30, 220, 40));
+
+        // 1) change_then_settle: ignores outside-ROI changes, waits for inside-ROI change, then settles.
+        let policy = WaitPolicy {
+            timeout_ms: 1000,
+            stable_ms: 100,
+            poll_ms: 25,
+            watch_region: Some(roi),
+            mode: WaitMode::ChangeThenSettle,
+            ..WaitPolicy::default()
+        }
+        .validate()
+        .unwrap();
+        let mut machine = FrameWaitMachine::new(policy, t0);
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(frame_a.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        // At t=120 (> stable_ms), ROI still unchanged (only outside ROI changed) -> must keep waiting!
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(frame_a_outside.clone(), at(120)), at(120))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        // At t=200, ROI changes to frame_b -> enters settle phase.
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(frame_b.clone(), at(200)), at(200))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        // At t=250, still < 100ms since change -> Continue.
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(frame_b.clone(), at(250)), at(250))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        // At t=300, stable for 100ms -> Done { settled: true, changed: true }.
+        match machine
+            .step(synthetic_frame(frame_b.clone(), at(300)), at(300))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled,
+                changed,
+                samples,
+                ..
+            } => {
+                assert!(settled);
+                assert!(changed);
+                assert_eq!(samples, 5);
+            }
+            WaitStep::Continue { .. } => panic!("expected Done after settle"),
+        }
+
+        // 2) change_then_settle timeout with no change -> outcome timeout, changed: false.
+        let mut no_change = FrameWaitMachine::new(policy, t0);
+        assert!(matches!(
+            no_change
+                .step(synthetic_frame(frame_a.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match no_change
+            .step(synthetic_frame(frame_a.clone(), at(1000)), at(1000))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled,
+                changed,
+                samples,
+                ..
+            } => {
+                assert!(!settled);
+                assert!(!changed);
+                assert_eq!(samples, 2);
+            }
+            WaitStep::Continue { .. } => panic!("expected timeout Done"),
+        }
+
+        // 3) change_then_settle timeout after change -> outcome timeout, changed: true.
+        let mut late_change = FrameWaitMachine::new(policy, t0);
+        assert!(matches!(
+            late_change
+                .step(synthetic_frame(frame_a.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        assert!(matches!(
+            late_change
+                .step(synthetic_frame(frame_b.clone(), at(950)), at(950))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match late_change
+            .step(synthetic_frame(frame_b.clone(), at(1000)), at(1000))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(!settled);
+                assert!(changed);
+            }
+            WaitStep::Continue { .. } => panic!("expected timeout Done"),
+        }
+
+        // 4) settle mode reports changed: false when baseline immediately settles.
+        let settle_policy = WaitPolicy {
+            timeout_ms: 500,
+            stable_ms: 100,
+            poll_ms: 25,
+            mode: WaitMode::Settle,
+            ..WaitPolicy::default()
+        };
+        let mut settle_only = FrameWaitMachine::new(settle_policy, t0);
+        assert!(matches!(
+            settle_only
+                .step(synthetic_frame(frame_a.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match settle_only
+            .step(synthetic_frame(frame_a.clone(), at(100)), at(100))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(settled);
+                assert!(!changed);
+            }
+            WaitStep::Continue { .. } => panic!("expected settle Done"),
+        }
+
+        // 5) watch_region exceeding frame dimensions returns Err at wait time.
+        let bad_roi_policy = WaitPolicy {
+            watch_region: Some(WatchRegion {
+                left: 80,
+                top: 0,
+                width: 30,
+                height: 20,
+            }),
+            ..WaitPolicy::default()
+        };
+        let mut bad_machine = FrameWaitMachine::new(bad_roi_policy, t0);
+        assert!(
+            bad_machine
+                .step(synthetic_frame(frame_a, at(0)), at(0))
+                .is_err()
+        );
     }
 }
