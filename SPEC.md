@@ -107,7 +107,7 @@ flowchart TD
 - **影像解析度等級（`RSGUI_DECISION_IMAGE_RESOLUTION`）**：支援 `low`、`medium`（**預設**）、`high`、`ultra_high`。
 - **座標遮罩與 Set-of-Mark（SoM）標註**：
   - 送往 Gemini 的 JSON Payload 嚴格剝除所有 `(x, y)` 座標欄位，僅傳送 `goal`、影像與每個候選之 `id` 與 `description`。
-  - **`[v2.0 規劃]` 推論副本 SoM 視覺標註**：於多候選遠端推論時，在縮放後的推論專用副本緩衝區上（不改動 `CaptureProof` 原始像素）繪製候選框與編號 `[1]`、`[2]`，並於對應 `candidate.description` 前綴附註 `[Marker #N]`，以提升多按鈕場景的識別信心並降低 `noul` 模糊度。
+  - **推論副本 SoM 視覺標註（`RSGUI_DECISION_SOM`，預設 `true`）**：於多候選遠端推論（`candidates.len() >= 2` 且需影像）時，在縮放後的推論專用副本緩衝區上（不改動 `CaptureProof` 原始像素）繪製候選框與編號 `[1]`、`[2]`，並於對應 `candidate.description` 前綴附註 `[Marker #N]`，以提升多按鈕場景的識別信心並降低 `noul` 模糊度；`decision_status` 回報 `set_of_mark` 狀態。
 
 ### 3.3 置信度門檻、機密防護與冷卻策略
 
@@ -150,10 +150,10 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
 - **行為**：唯讀檢查 `mode`、`provider_ready`、`provider_model`（`local` 模式下為 `null`）、`image_resolution`、`max_image_dim`、`hook`、`gemini_decision_1` 探索狀態、`evaluations`、`action_attempts`、`pending_decision` 與 `automatic_retries: false`。保留既有 `capture_id` 與 `decision_id`。
 
 #### 2. `decision_observe`
-- **輸入**：`{target: string, display?: string, ensure_foreground?: bool /* [v2.0 規劃]，預設 false */}`。
+- **輸入**：`{target: string, display?: string, ensure_foreground?: bool /* 預設 false */}`。
 - **行為**：
   - 預設被動擷取已處於前景且未最小化的 `target` 視窗（不搶奪其他視窗焦點）。
-  - `[v2.0 規劃]` 若 `ensure_foreground: true` 且目標失焦，則先喚起視窗並執行短暫重繪穩定迴圈（上限 `150 ms`）後擷取。
+  - 若 `ensure_foreground: true` 且目標失焦，則先喚起視窗並執行短暫重繪穩定迴圈（上限 `150 ms`）後擷取。
   - 清除既有 `pending_decision`，核發新單次 `capture_id` 與 PNG 影像。
 
 #### 3. `decision_evaluate`
@@ -182,12 +182,12 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
   - `target: string`、`display?: string`
   - `capture_id?: string`（省略時自動執行被動觀察擷取基準幀）
   - `activate?: bool`（預設 `false`；不可與既有 `capture_id` 並用）
-  - `[v2.0 規劃]` `activate_settle_ms?: integer`（預設 `150`，當 `activate: true` 且視窗原本非前景時等待重繪穩定之上限毫秒數）
+  - `activate_settle_ms?: integer`（`0..=1000`，預設 `150`，當 `activate: true` 且視窗原本非前景時等待重繪穩定之上限毫秒數；不可與 `capture_id` 並用）
   - `goal: string`、`minimum_confidence?: number`
   - `candidates: SelectCandidate[1..32]`：每項含 `id`、`description` 與選填 `action` 及/或 `template: {path, confidence?, exact?, scale?}`。
-  - `follow_up?: FollowUpAction[0..8]`：支援 `type_text`（`[v2.0 規劃]` 含選填 `clear_first?: bool`）、`hotkey`、`click`、`scroll`、`click_template`（每步 `delay_ms: 0..500`）。
+  - `follow_up?: FollowUpAction[0..8]`：支援 `type_text`（含選填 `clear_first?: bool`）、`hotkey`、`click`、`scroll`、`click_template`（每步 `delay_ms: 0..500`）。
   - `return_image?: bool`（預設 `true`；設為 `false` 時跳過最終回傳截圖的 PNG 編碼與傳輸負荷，仍核發有效 `capture_id`）。
-  - `wait?: WaitPolicy`（現行：`timeout_ms: 50..5000` 預設 `1500`、`stable_ms: 25..1000` 預設 `100`、`poll_ms: 5..100` 預設 `25`、`allow_hover: true`、`allow_caret_drift: true`；`[v2.0 規劃]`：擴展 `timeout_ms` 上限至 `15000`，新增 `watch_region?: CaptureRect` 與 `mode?: "settle" | "change_then_settle"`）。
+  - `wait?: WaitPolicy`（`timeout_ms: 50..15000` 預設 `1500`、`stable_ms: 25..1000` 預設 `100`、`poll_ms: 5..100` 預設 `25`、`allow_hover: true`、`allow_caret_drift: true`、選填 `watch_region?: CaptureRect` 與 `mode?: "settle" | "change_then_settle"`，並於結果回傳 `"changed": bool`）。
 - **三層決策路由規則**：
   1. **`fast_path_single`**：`candidates.len() == 1` 且未提供 `template` 時，**0 次遠端呼叫**直接執行。
   2. **`fast_path_template`**：候選提供本地圖片 `template`，於記憶體內透過 `AutoGui::locate_all` 在基準幀上精確命中唯一有效座標（`valid_centers.len() == 1`）時，**0 次遠端呼叫**直接點擊該中心。
@@ -204,7 +204,7 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
      - 當 `allow_hover: true`（`decision_*` 預設）時，點前驗證僅執行低延遲 Win32 幾何與前景確認，避免截圖耗時期間產生實體游標漂移誤殺。
      - 當 `allow_hover: false`（嚴格模式）時，若 `post_move` 截圖期間出現非 fail-safe 角落之 `<= 1 px` 微幅偏移且目標 32×32 像素與視窗邊界皆無異動，允許執行單次微秒級座標重對齊後送出點擊；超過 `1 px` 或觸及 fail-safe 角落則嚴格拒絕並回報。
 2. **IME 輸入法組字保護（CJK / Bopomofo Hygiene）**：
-   - 在開啟 Windows 注音 IME 的瀏覽器輸入框中，`type_text` 應避免使用會觸發組字預編輯的相依控制字元；建議於 `follow_up` 使用 `clear_first: true`（`[v2.0 規劃]`）或 `Escape -> Ctrl+A -> Backspace` 清除組字殘留後再輸入。
+   - 在開啟 Windows 注音 IME 的瀏覽器輸入框中，`type_text` 應避免使用會觸發組字預編輯的相依控制字元；建議於 `follow_up` 使用 `clear_first: true` 或 `Escape -> Ctrl+A -> Backspace` 清除組字殘留後再輸入。
 
 ---
 

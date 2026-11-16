@@ -7,11 +7,13 @@ offline CI passes, live web E2E validation, and pending native fixture pointer w
 
 | Scope | Observed result |
 | --- | --- |
-| Rust workspace, all features | 113 tests passed; 4 live desktop tests ignored by default |
-| Decision core | 18 offline tests passed, included in the workspace total |
+| Rust workspace, all features | 170 tests passed (`autogui` 39, `hotkey_order` 1, `app_control` 47, `autogui_control` 5, `rsgui_decision` 5, `autogui_runtime` 48, `rsgui_decision_core` 25); 4 live desktop tests ignored by default |
+| `autogui --no-default-features` | 49 tests passed (`autogui` 32, `hotkey_order` 1, `app_control` 16) |
+| Decision core | 25 offline tests passed, included in the workspace total |
 | Format and Clippy | Passed, warnings treated as errors |
 | Windows release build | Passed |
 | MCP | 20 tools (14 native + 6 `decision_*` including `decision_select`); initialization, protocol errors, lazy DLL and missing-DLL checks passed |
+| Phase 0+1 v2.0 features | Merged `feat/p0-focus` (`activate_settle_ms`, `ensure_foreground`, `<= 1 px` strict pointer realignment), `feat/p1-som` (`RSGUI_DECISION_SOM` SoM visual markers + `[Marker #N]`), and `feat/p1-wait` (`timeout_ms <= 15000`, `watch_region`, `mode: settle \| change_then_settle`, `clear_first`); unit + MCP protocol checks passed (no new live desktop runs yet) |
 | Local replacement | Staging, checksums, old-process preservation, rollback, tamper refusal and restore passed in temporary directories |
 | Lazy old runtime | An old MCP with no DLL loaded before upgrade successfully loaded the new ABI-compatible runtime afterwards |
 | Windows runner compatibility | UTF-8 BOM stdin and short TEMP aliases reproduced and fixed; combined local regression passed |
