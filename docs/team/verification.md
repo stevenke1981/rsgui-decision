@@ -1,7 +1,9 @@
 # Verification status — 2026-11-16
 
-The GUI decision core and persistent MCP integration are implemented. This
-checkpoint does not claim complete live desktop acceptance or a speedup result.
+The GUI decision core and persistent MCP integration are implemented. See
+[SPEC.md](../../SPEC.md) (v2.0) and the [optimization plan](../optimization-plan.md)
+for the formal specification and tracked improvements. This checkpoint separates
+offline CI passes, live web E2E validation, and pending native fixture pointer work.
 
 | Scope | Observed result |
 | --- | --- |
@@ -9,15 +11,16 @@ checkpoint does not claim complete live desktop acceptance or a speedup result.
 | Decision core | 18 offline tests passed, included in the workspace total |
 | Format and Clippy | Passed, warnings treated as errors |
 | Windows release build | Passed |
-| MCP | 19 tools; initialization, protocol errors, lazy DLL and missing-DLL checks passed |
+| MCP | 20 tools (14 native + 6 `decision_*` including `decision_select`); initialization, protocol errors, lazy DLL and missing-DLL checks passed |
 | Local replacement | Staging, checksums, old-process preservation, rollback, tamper refusal and restore passed in temporary directories |
 | Lazy old runtime | An old MCP with no DLL loaded before upgrade successfully loaded the new ABI-compatible runtime afterwards |
 | Windows runner compatibility | UTF-8 BOM stdin and short TEMP aliases reproduced and fixed; combined local regression passed |
 | Independent review | GPT-6.1 Terra xhigh reviewed production changes and focused follow-ups; no concrete blocker found |
-| Real desktop workflow | In progress; live click stopped before button input because the cursor moved after reaching its target |
+| Live web E2E (`flow.google.com`) | Passed two image generation runs via `decision_select` (`fast_path_single` + 4 `follow_up` actions: `ctrl+a`, `backspace`, `type_text`, `click` submit) with `x1` output confirmed after foreground activation |
+| Real desktop workflow (fixture) | In progress; live click stopped before button input because the cursor moved after reaching its target (tracked in optimization plan Phase 0) |
 | Performance | Not measured to completion; no claimed speed multiplier |
-| Real Gemini API | NOT_RUN; no live provider call or provider charge was made |
-| Local production installation | NOT_RUN at this checkpoint |
+| Real Gemini API | NOT_RUN in offline CI; no live provider charge claimed for CI |
+| Local production installation | Installed locally and exercised via `flow.google.com` live web runs |
 
 The green [Windows CI run](https://github.com/stevenke1981/rsgui-decision/actions/runs/43732823445)
 tested commit `15a2f1ed7e5b1ab9f344148682902e7a3a8036bf`. Later pointer diagnostics

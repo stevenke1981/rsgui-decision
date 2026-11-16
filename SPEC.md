@@ -1,695 +1,274 @@
-# autogui-rs 規格書（給 Grok Build）
+# rsgui-decision 與 autogui 整合規格書（Specification）
 
-版本：1.0  
-日期：2026-09-26  
-對齊對象：PyAutoGUI 0.9.x + PyScreeze locate API + PyGetWindow Win32 視窗 API  
-交付物：可編譯的 Rust library crate `autogui`，不是 Python binding（PyO3 列為 v2，本規格不實作）
+版本：2.0  
+日期：2026-11-16  
+專案：`rsgui-decision`（整合原生 `autogui` 執行層 + `rsgui-decision-core` 有界決策核心 + 常駐 MCP 伺服器）  
+優化路線圖：[優化改善計畫](docs/optimization-plan.md)  
+驗證狀態：[驗證報告](docs/team/verification.md)
 
-本文件是唯一行為來源。與 PyAutoGUI 文件衝突時，以「本文件明確寫下的差異」為準；未寫差異則對齊 PyAutoGUI。
+本文件為 `rsgui-decision` 專案的唯一行為規格來源。第 1–6 節規範整體架構、安全不變量、`rsgui-decision-core` 決策契約、20 個 MCP 工具與 v2.0 規劃擴充；第 7–15 節保留並更新底層 `autogui` Rust 程式庫之 API 規格。
 
 ---
 
-## 1. 目標與非目標
+## 1. 目標、設計不變量與非目標（Scope & Invariants）
 
-### 1.1 目標
+### 1.1 專案目標
 
-用 Rust 提供與 PyAutoGUI 同等的桌面自動化：
+1. **沿用原生執行層**：以 `autogui`（Win32 視窗管理、XCap 多螢幕擷取、Enigo/SendInput 鍵鼠輸入、純 Rust FFT 模板匹配）作為單一序列式執行引擎。
+2. **有界代理決策（Bounded GUI Decisions）**：在 Rust 內實作 `rsgui-decision-core`（`decision/` crate），提供 **觀察 → 固定候選決策 → 一次操作 → 本機適應等待 → 新截圖** 閉環。
+3. **混合快速／慢速選擇路徑**：透過 `decision_select` 與 `decision_step` 整合本機單一候選快路徑（`fast_path_single`）、本機唯一模板快路徑（`fast_path_template`）、以及 Gemini Decision 1 多候選推論慢路徑，支援最多 8 步 `follow_up` 連續操作。
+4. **按需載入與無頭就緒**：Windows 下提供輕量啟動器（`rsgui-decision.exe` / `autogui-control.exe`）與 `autogui_runtime.dll` 分離架構，並支援無人值守檢查（`session_status`）與 IDD 虛擬顯示器。
 
-1. 滑鼠：移動、點擊、拖曳、滾輪、按住/放開，含 duration + tween。
-2. 鍵盤：打字、單鍵、組合鍵、按住/放開。
-3. 安全：FAILSAFE 四角中斷、每次呼叫後 PAUSE。
-4. 螢幕：主螢幕尺寸、滑鼠座標、截圖、讀像素、顏色比對。
-5. 找圖：在螢幕或既有圖上找模板，支援 region / grayscale / confidence。
-6. **Windows 視窗控制（v1 必做）**：列舉、標題搜尋、啟用、最大/最小/還原、移動、縮放、關閉。
+### 1.2 核心安全不變量（Invariants）
 
-### 1.2 非目標（v1 禁止實作）
+1. **禁止模型生成任意動作或座標**：遠端模型或決策 Hook 僅能從呼叫端預先提交的 `1..=32` 個不可變候選（`Candidate`）中擇一 `candidate.id`，或回傳安全 catch-all（`observe` / `wait` / `stop` / `done`）。
+2. **單次憑證與失敗關閉失效（Single-Use Proof & Fail-Closed Invalidation）**：
+   - `capture` 與 `decision_observe` 核發有效期限 **60 秒** 的單次 `capture_id`（`c1`, `c2`, ...）。
+   - `decision_evaluate` 核發單次 `decision_id`（`d1`, `d2`, ...）。
+   - 任何可能改變焦點、視窗狀態、顯示器拓撲或畫面的工具呼叫（除唯讀 `session_status`、`decision_status` 與保留既有截圖的 `decision_evaluate` 外），即便參數驗證失敗，亦**立即清除**尚未使用的 `capture_id` 與 `decision_id`。
+   - 任何針對 `click_at`、`scroll`、`decision_act` 的呼叫嘗試（包含參數解碼失敗）均立即消耗該授權，**絕不自動重試已送出或狀態未知的輸入（`automatic_retry: false`）**。
+3. **像素穩定不等於語意完成（Visual Stability != Semantic Completion）**：
+   - 本機等待迴圈回傳 `outcome: "settled"` 僅代表畫面像素於 `stable_ms` 內未發生超過容差的變動，不代表提交成功、資料已儲存或生成完畢。
+4. **主螢幕四角 Fail-Safe 與協作取消（Corner Fail-Safe & Cancellation）**：
+   - 即使在 `PauseGuard::zero` 內部快速輪詢與 `follow_up` 連續動作期間，主螢幕四角中斷檢查與 MCP 協作取消皆持續生效。
 
-- `alert` / `confirm` / `prompt` 訊息框
-- OCR
-- 鍵盤 hook / 讀目前按鍵狀態 / keylogging
-- 多螢幕虛擬桌面座標（僅主螢幕）
-- Android / iOS
-- macOS / Linux 視窗控制（API 要存在，執行時回 `UnsupportedPlatform`）
-- 與 PyAutoGUI 函式名稱 100% snake_case 以外的別名洪水
-- 遊戲手把 / HID 虛擬裝置
+### 1.3 非目標（Out of Scope）
 
-### 1.3 成功標準
+- 不移植原始 coding-agent 的 skills / retrieval / memory / compression 決策域。
+- 不實作任意系統指令執行、強制終止行程（僅提供禮貌性 `WM_CLOSE`）、UI Automation 樹狀爬梳、OCR 或自動繞過鎖定畫面。
+- 不做跨視窗/跨帳號之自動認證或憑證擷取（`.env` 不會自動載入）。
 
-在 Windows 10/11 上，下列腳本語意可對應 PyAutoGUI：
+---
+
+## 2. 系統架構與 Workspace 結構
+
+### 2.1 Workspace Crates 與模組
 
 ```text
-size() → 主螢幕寬高
-move_to(100, 150, duration=0.5)
-click()
-write("Hello", interval=0.05)
-hotkey(["ctrl", "c"])
-box = locate_on_screen("button.png", confidence=0.9)
-click_image("button.png")
-wins = get_windows_with_title("Notepad")
-wins[0].activate(); wins[0].resize_to(800, 600)
+rsgui-decision/
+  Cargo.toml              // Workspace: root crate `autogui` + members ["runtime", "launcher", "decision"]
+  SPEC.md                 // 本規格書 (v2.0)
+  decision/               // `rsgui-decision-core`：有界決策核心、模式路由、脫敏、冷卻、Hook API
+  runtime/                // `autogui_runtime.dll`：C ABI 邊界與 MCP/CLI 執行期進入點
+  launcher/               // 輕量啟動器 `rsgui-decision.exe` / `autogui-control.exe`
+  src/                    // `autogui` 原生程式庫：Win32 視窗、XCap 擷取、Enigo/SendInput、FFT 找圖
+  examples/
+    app_control.rs        // 原生 CLI 與 MCP 參考主控
+    support/              // mcp.rs, mcp_tools.rs, mcp_decision.rs, mcp_input.rs, session.rs 等
+                          // [v2.0 規劃] 抽離至獨立 Workspace 模組以消除重複編譯
+  docs/
+    optimization-plan.md  // 優化改善計畫 (Phase 0–2)
+    decision-integration.md
+    team/verification.md
+  skills/autogui-control/ // Agent 操作 Skill 與 Decision MCP Runbook
 ```
 
-Linux/macOS：輸入 + 截圖 + 找圖必須能編過；視窗方法編過但呼叫失敗。
+### 2.2 Launcher / Runtime DLL 邊界規格
+
+```mermaid
+flowchart TD
+    Host["Agent Host (AGY / Codex / Claude)"] <-->|"stdio JSON-RPC 2.0"| Launcher["rsgui-decision.exe / autogui-control.exe"]
+    Launcher -->|"--help / --version / initialize / tools/list / ping<br/>(0 DLL 載入開銷)"| Launcher
+    Launcher -->|"首次 tools/call 或控制型 CLI<br/>LoadLibraryW + ABI 檢查"| Runtime["autogui_runtime.dll"]
+    Runtime --> Core["rsgui-decision-core (decision/)"]
+    Runtime --> AutoGui["autogui (src/)"]
+    Core -->|"HTTPS Keep-Alive (PNG <= 1280px, 脫敏描述)"| GeminiAPI["Google Gemini Decision 1<br/>/v1beta/decisions"]
+```
+
+- **按需載入**：啟動器本身處理 `--help`、`--version`、MCP `initialize`、`notifications/initialized`、`tools/list` 與 `ping` 時**不載入** `autogui_runtime.dll`；首次進入 `tools/call` 或執行控制型 CLI 時才以 `LoadLibraryW` 載入同目錄 DLL 並驗證 ABI。
+- **大小與溢位邊界**：Launcher / Runtime ABI 請求上限 **1 MiB**、回應上限 **20 MiB**；輸入超限回傳結束碼 `2`。
+- **Release 最佳化配置**：整體啟用 `opt-level = "s"`、`lto = "thin"`、`strip = "symbols"`、`panic = "unwind"`（維持 `Drop` 清理安全）；`autogui` 與 `rustfft` 維持 `opt-level = 3`。
 
 ---
 
-## 2. 平台矩陣
+## 3. 決策核心契約（`rsgui-decision-core` Contract）
+
+### 3.1 執行模式與 Hook（`RSGUI_DECISION_MODE`）
+
+`RSGUI_DECISION_MODE` 接受 `local`、`auto`（**預設**）、`gemini`（忽略前後空白與大小寫）：
+
+| 模式 | 憑證讀取 | 單一候選（`Facts::Ready`） | 多候選（`Facts::Unknown`, `2..=32`） | 遠端異常／低信心／超時行為 |
+| :--- | :--- | :--- | :--- | :--- |
+| `local` | **不讀取**環境金鑰、零網路請求 | 本機確定性回傳 `choose`（`calls: 0`） | 本機回傳 `observe`（`calls: 0`） | 不適用 |
+| `auto`（預設） | 優先讀取 `GEMINI_API_KEY`，其次 `GOOGLE_API_KEY` | 本機確定性回傳 `choose`（`calls: 0`） | 有金鑰則由 `PreferGeminiDecisionHook` 優先呼叫 Gemini Decision 1；無金鑰回傳 `observe` | **安全降級為 `observe`**（`source: "auto_fallback"`，附帶 `error_code` 與 `error`） |
+| `gemini` | 必須具備有效金鑰，否則回傳 `GEMINI_MISSING_API_KEY` | 本機確定性回傳 `choose`（`calls: 0`） | 強制呼叫 Gemini Decision 1 | **直接回傳錯誤**（不降級） |
+
+- **確定性原則**：即使在 `auto` 或 `gemini` 模式下，單一有效候選（`Facts::Ready`）與 `Facts::Wait` / `Facts::Done` / `Facts::Blocked` 皆以 `calls: 0` 在本機決定（除非自訂 Rust `DecisionHook` 明確設定 `evaluate_ready: true`）。
+- **嚴禁靜默回退候選**：遠端失敗、拒絕或信心不足時，無論任何模式皆**禁止**自動選擇第一個候選 `candidates[0]`。`Error::InvalidInput` 與 `Error::Cancelled` 在所有模式下均直接向上拋出。
+- **運行時無鎖探索**：工作階段內操作型工具使用 `Engine::from_env_runtime()`，不掃描 `PATH` 與本機 Sidecar 埠；僅唯讀 `decision_status` 透過 `probe_discovery_cached`（10 ms TCP 超時、可由 `RSGUI_DECISION_PROBE_SIDECAR=0` 關閉）探測本機 `gemini-core` CLI 與 `127.0.0.1:8792/health`。
+
+### 3.2 遠端推論影像、視覺標記與解析度規格
+
+- **端點與模型**：固定 `https://generativelanguage.googleapis.com/v1beta/decisions`，模型 `gemini-decision-1`，停用 HTTP Redirect 與自動重試，啟用 HTTP Keep-Alive 連線池（於 `decision_observe` / `decision_evaluate` / `decision_step` / `decision_select` 時於記憶體內預熱 `warm_up_client()`，無實際網路 I/O）。
+- **推論縮放（`RSGUI_DECISION_MAX_IMAGE_DIM`）**：
+  - 預設 **`1280`**（`0` 停用縮放；有效範圍 `320..=3840`）。
+  - 使用 `FilterType::Triangle` 等比例縮放並以 PNG `FilterType::Sub` 快速無損編碼（Base64 上限 `16 MiB` / 解碼上限 `12 MiB`）。
+  - `CaptureProof` 始終保留原生實體像素解析度，所有 `(x, y)` 座標皆以原生視窗擷取圖左上角 `(0, 0)` 為準。
+- **影像解析度等級（`RSGUI_DECISION_IMAGE_RESOLUTION`）**：支援 `low`、`medium`（**預設**）、`high`、`ultra_high`。
+- **座標遮罩與 Set-of-Mark（SoM）標註**：
+  - 送往 Gemini 的 JSON Payload 嚴格剝除所有 `(x, y)` 座標欄位，僅傳送 `goal`、影像與每個候選之 `id` 與 `description`。
+  - **`[v2.0 規劃]` 推論副本 SoM 視覺標註**：於多候選遠端推論時，在縮放後的推論專用副本緩衝區上（不改動 `CaptureProof` 原始像素）繪製候選框與編號 `[1]`、`[2]`，並於對應 `candidate.description` 前綴附註 `[Marker #N]`，以提升多按鈕場景的識別信心並降低 `noul` 模糊度。
+
+### 3.3 置信度門檻、機密防護與冷卻策略
+
+- **置信度與模糊度檢查**：
+  - `minimum_confidence`：允許 `0.5..=1.0`（預設 `0.85`）。
+  - `SEMANTIC_THRESHOLD`：`done` / `blocked` 語意判定需 $\ge 0.85$。
+  - `MAX_AMBIGUOUS_NOUL`：`noul > 0.22` 時拒絕選擇並觸發 `GEMINI_LOW_CONFIDENCE`。
+- **機密脫敏與不可變拒絕**：
+  - 送出前自動將 `goal` 與 `candidate.description` 內的 API Key 原文、Bearer Token、PEM 私鑰區塊與常見金鑰前綴（`AIza`、`sk-`、`ghp_` 等）替換為 `[REDACTED]`。
+  - 若不可變欄位（`candidate.id`）或影像 Base64 內容包含目前設定的 API Key，立即拒絕為 `INVALID_INPUT`（不送出、不降級）。
+- **錯誤碼與冷卻時間（Cooldowns）**：
+
+| 錯誤情境 | 對應 `error_code` | 冷卻時間（Cooldown） | 備註 |
+| :--- | :--- | :--- | :--- |
+| HTTP 401 / 403 | `GEMINI_AUTH` | **600 秒** | 忽略 `Retry-After` |
+| HTTP 429 | `GEMINI_RATE_LIMIT` | 依 `Retry-After` 限制於 **1..=600 秒**（預設 **60 秒**） | 支援整數秒 |
+| 請求超時 | `GEMINI_TIMEOUT` | **30 秒** | `RSGUI_DECISION_TIMEOUT_MS` 預設 `1500`（允許 `100..=10000`） |
+| 無效輸入／取消 | `INVALID_INPUT` / `CANCELLED` | 無 | 永遠直接回報錯誤 |
+
+---
+
+## 4. MCP 工具完整規格（20 Tools）
+
+MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**（保留 14 個 `autogui` 原生工具 + 新增 6 個 `decision_*` 工具）。工具定義檔位於 `examples/support/mcp_tools.json` 與 `examples/support/decision_tools.json`（發行包為 `docs/mcp-tools.json` 與 `docs/decision-tools.json`）。
+
+### 4.1 保留之 14 個原生 `autogui` MCP 工具
+
+| 類別 | 工具名稱 | 核心語意與憑證規則 |
+| :--- | :--- | :--- |
+| 環境與顯示器 | `session_status`、`displays_list`、`display_capture`、`window_to_display` | 唯讀就緒探測（`session_status` 保留既有憑證）；顯示器列舉/擷取/移動視窗至指定顯示器（含 IDD 虛擬螢幕）。 |
+| 視窗管理 | `windows_list`、`window_control` | 列舉視窗並核發連線內有效之 `target`（`w1-0`）；支援 `inspect`/`activate`/`minimize`/`maximize`/`restore`/`hide`/`show`/`move`/`resize`/`close`。 |
+| 截圖與辨識 | `capture`、`locate`、`click_image` | `capture` 會強制喚起前景視窗並核發單次 `capture_id`（有效 60 秒）；`locate`/`click_image` 執行檔案模板定位與點擊。 |
+| 受檢輸入 | `click_at`、`scroll`、`type_text`、`hotkey` | `click_at`/`scroll` 必須綁定最新 `capture_id` 且通過嚴格 32×32 像素區塊與游標讀回檢查；`type_text` 每批最多 32 Unicode 字元並檢查前景與取消。 |
+| 螢幕保護程式 | `screensaver` | 支援 `status`、`pause`（1–86400 秒，依連線租約於斷線時還原）、`resume`、`stop`。 |
+
+### 4.2 新增之 6 個決策 MCP 工具（Decision Tools）
+
+#### 1. `decision_status`
+- **輸入**：`{}`（嚴格拒絕未知欄位）。
+- **行為**：唯讀檢查 `mode`、`provider_ready`、`provider_model`（`local` 模式下為 `null`）、`image_resolution`、`max_image_dim`、`hook`、`gemini_decision_1` 探索狀態、`evaluations`、`action_attempts`、`pending_decision` 與 `automatic_retries: false`。保留既有 `capture_id` 與 `decision_id`。
+
+#### 2. `decision_observe`
+- **輸入**：`{target: string, display?: string, ensure_foreground?: bool /* [v2.0 規劃]，預設 false */}`。
+- **行為**：
+  - 預設被動擷取已處於前景且未最小化的 `target` 視窗（不搶奪其他視窗焦點）。
+  - `[v2.0 規劃]` 若 `ensure_foreground: true` 且目標失焦，則先喚起視窗並執行短暫重繪穩定迴圈（上限 `150 ms`）後擷取。
+  - 清除既有 `pending_decision`，核發新單次 `capture_id` 與 PNG 影像。
+
+#### 3. `decision_evaluate`
+- **輸入**：`{target: string, capture_id: string, goal: string (1..16000), candidates: GuiCandidate[1..32], minimum_confidence?: number (0.5..1.0, default 0.85)}`。
+- **候選格式（`GuiCandidate`）**：
+  - `id`：`^[a-z][a-z0-9_]{0,63}$`（不可為 `observe` / `wait` / `stop` / `done`）。
+  - `description`：`1..2048` 字元（建議含可見文字與容器內相對位置）。
+  - `action`：`{"type":"click","x","y"}` | `{"type":"scroll","x","y","clicks","horizontal?"}` | `{"type":"type_text","text"}` | `{"type":"hotkey","keys"}`。
+- **行為**：
+  - 驗證邊界與候選（啟用內部 `allow_caret_drift: true`：每個候選點周圍 32×32 像素必須完全一致，保護區外容忍 `clamp(total_pixels / 1000, 64, 2500)` 像素之閃爍漂移）。
+  - 保留 `capture_id`；若決策為 `choose`，核發單次 `decision_id` 並將唯一當選候選存於伺服器端。
+
+#### 4. `decision_act`
+- **輸入**：`{decision_id: string, wait?: WaitPolicy}`。
+- **行為**：
+  - 立即消耗 `decision_id` 與對應 `CaptureProof`。
+  - 再驗證視窗識別、邊界與像素（預設 `allow_caret_drift: true`, `allow_hover: true`；`allow_hover: true` 允許移動游標後網頁 `:hover` 變色而維持幾何與游標讀回檢查）。
+  - 執行唯一已存動作，隨後進入本機 `wait_for_frame` 輪詢（預設 `25 -> 50 -> 100 ms` 退避），回傳新截圖與新 `capture_id`。
+
+#### 5. `decision_step`
+- **輸入**：`{request: Evaluate, wait?: WaitPolicy}`。
+- **行為**：單次呼叫依序執行 `decision_evaluate` 與（僅當 `action == "choose"` 時）`decision_act`，將 `evaluation` 合併於輸出 JSON。
+
+#### 6. `decision_select`（混合快速／慢速選擇與多步執行工具）
+- **輸入欄位**：
+  - `target: string`、`display?: string`
+  - `capture_id?: string`（省略時自動執行被動觀察擷取基準幀）
+  - `activate?: bool`（預設 `false`；不可與既有 `capture_id` 並用）
+  - `[v2.0 規劃]` `activate_settle_ms?: integer`（預設 `150`，當 `activate: true` 且視窗原本非前景時等待重繪穩定之上限毫秒數）
+  - `goal: string`、`minimum_confidence?: number`
+  - `candidates: SelectCandidate[1..32]`：每項含 `id`、`description` 與選填 `action` 及/或 `template: {path, confidence?, exact?, scale?}`。
+  - `follow_up?: FollowUpAction[0..8]`：支援 `type_text`（`[v2.0 規劃]` 含選填 `clear_first?: bool`）、`hotkey`、`click`、`scroll`、`click_template`（每步 `delay_ms: 0..500`）。
+  - `return_image?: bool`（預設 `true`；設為 `false` 時跳過最終回傳截圖的 PNG 編碼與傳輸負荷，仍核發有效 `capture_id`）。
+  - `wait?: WaitPolicy`（現行：`timeout_ms: 50..5000` 預設 `1500`、`stable_ms: 25..1000` 預設 `100`、`poll_ms: 5..100` 預設 `25`、`allow_hover: true`、`allow_caret_drift: true`；`[v2.0 規劃]`：擴展 `timeout_ms` 上限至 `15000`，新增 `watch_region?: CaptureRect` 與 `mode?: "settle" | "change_then_settle"`）。
+- **三層決策路由規則**：
+  1. **`fast_path_single`**：`candidates.len() == 1` 且未提供 `template` 時，**0 次遠端呼叫**直接執行。
+  2. **`fast_path_template`**：候選提供本地圖片 `template`，於記憶體內透過 `AutoGui::locate_all` 在基準幀上精確命中唯一有效座標（`valid_centers.len() == 1`）時，**0 次遠端呼叫**直接點擊該中心。
+  3. **多候選與未決處理**：
+     - 若有 2 個以上有效候選（含模板未唯一命中但具 $\ge 2$ 個具體後備候選），進入 `SlowEvaluate` 呼叫 Gemini Decision 1（`auto` 失敗時安全降級為 `observe`）。
+     - 若模板匹配多處（`observe_ambiguous_template`）或無命中且後備不足 2 項（`observe_no_template_match`），不送遠端呼叫，直接回傳 `observe` 與新 `capture_id`。
+
+---
+
+## 5. 實機游標穩定性與輸入衛生規格
+
+1. **游標抵達與點前檢查（Pointer Arrival & Readback）**：
+   - 依 `docs/optimization-plan.md` Phase 0 規劃，在 `send_pointer_at`（`examples/support/mcp_tools.rs`）執行 `move_cursor_and_wait` 後：
+     - 當 `allow_hover: true`（`decision_*` 預設）時，點前驗證僅執行低延遲 Win32 幾何與前景確認，避免截圖耗時期間產生實體游標漂移誤殺。
+     - 當 `allow_hover: false`（嚴格模式）時，若 `post_move` 截圖期間出現非 fail-safe 角落之 `<= 1 px` 微幅偏移且目標 32×32 像素與視窗邊界皆無異動，允許執行單次微秒級座標重對齊後送出點擊；超過 `1 px` 或觸及 fail-safe 角落則嚴格拒絕並回報。
+2. **IME 輸入法組字保護（CJK / Bopomofo Hygiene）**：
+   - 在開啟 Windows 注音 IME 的瀏覽器輸入框中，`type_text` 應避免使用會觸發組字預編輯的相依控制字元；建議於 `follow_up` 使用 `clear_first: true`（`[v2.0 規劃]`）或 `Escape -> Ctrl+A -> Backspace` 清除組字殘留後再輸入。
+
+---
+
+## 6. 驗收標準與測試矩陣（Verification Matrix）
+
+| 測試層級 | 必備命令與覆蓋範圍 | 通過門檻 |
+| :--- | :--- | :--- |
+| **Rust 單元與離線整合測試** | `cargo test --workspace --all-features --locked` 與 `--no-default-features`；`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`；`cargo fmt --all -- --check` | 100% 通過、Clippy 零警告；涵蓋 `FakeBackend`、32×32 保護區對比、游標漂移容差、機密脫敏、HTTP 401/403/429/Timeout 冷卻、單次憑證消耗與 `fast_path_*` 路由。 |
+| **MCP 協定與封裝測試** | `.\tests\mcp-protocol.ps1`、`.\tests\hooks.ps1`、`.\tests\local-install.ps1` | 驗證 Launcher 未載入 DLL 即完成 `initialize` / `tools/list`（20 個工具）、缺席 DLL 明確錯誤、Antigravity Hook 檢查、SHA-256 校驗與事務性升級／回滾。 |
+| **實機端到端驗收（Live E2E）** | `live_app_control`（Windows Fixture）與實際 Web App（如 `flow.google.com`） | Fixture 通過游標精準抵達、點擊與 Unicode 輸入；`flow.google.com` 實測單目標 + 4 步 `follow_up`（`fast_path_single`）完成圖片生成且 `x1` 數量正確。 |
+
+---
+
+## 7. 底層 `autogui` 程式庫規格（Core Library API & Platform Matrix）
+
+第 7–15 節定義底層 `autogui` crate 的 Rust 公開 API 與平台契約（自 v1.0 規格延續並對齊現行實作）。
+
+### 7.1 平台能力矩陣
 
 | 能力 | Windows | macOS | Linux X11 | Linux Wayland |
-|---|---|---|---|---|
-| 滑鼠鍵盤 | 必做 | 必做（需 Accessibility） | 必做 | Best-effort；失敗回明確錯誤 |
-| 截圖 | 必做 | 必做 | 必做 | 必做（權限不足則錯誤） |
-| 找圖 | 必做 | 必做 | 必做 | 必做 |
-| 視窗控制 | **必做** | 回 UnsupportedPlatform | 同左 | 同左 |
-| Fail-safe / pause | 必做 | 必做 | 必做 | 必做 |
+| :--- | :--- | :--- | :--- | :--- |
+| 滑鼠鍵盤（`os`） | Enigo + checked `SendInput`（含 `MOUSEEVENTF_VIRTUALDESK`） | Enigo（需 Accessibility） | Enigo | Best-effort；失敗回明確錯誤 |
+| 截圖與顯示器（`Display`） | XCap（主螢幕與多螢幕／IDD 虛擬螢幕實體像素） | XCap | XCap | 依桌面 Portal 權限 |
+| 找圖（`locate` / `opencv`） | 精確比對 + 純 Rust FFT / 積分圖（`opencv` 相容旗標） | 同左 | 同左 | 同左 |
+| 視窗控制（`Window`） | **完整 Win32**（`EnumWindows`、`SetForegroundWindow`、Scoped `PerMonitorV2` DPI Guard） | `UnsupportedPlatform` | `UnsupportedPlatform` | `UnsupportedPlatform` |
+| Fail-safe / Pause | 必做 | 必做 | 必做 | 必做 |
 
-Windows 視窗後端必須使用 Win32：
+### 7.2 座標、公開型別與錯誤
 
-- `EnumWindows` / `IsWindowVisible` / `GetWindowTextW`
-- `GetForegroundWindow` / `SetForegroundWindow` / `ShowWindow`
-- `GetWindowRect` / `SetWindowPos`
-- `IsIconic` / `IsZoomed`
-- `PostMessageW(WM_CLOSE)`
-- 必要時 `AttachThreadInput` 處理前景鎖定
+- **座標系**：原點為主螢幕左上 `(0, 0)`，X 向右、Y 向下，單位為實體像素（`i32`）。多螢幕／虛擬桌面座標可為負數。
+- **公開型別**：`Point`、`Size`、`Rect`（含相容別名 `pub type Box = Rect`）、`Rgb`、`MouseButton`、`ScrollDirection`、`Screenshot`、`Display`、`Window`、`Settings`、`LocateOptions`、`Tween`、`KeyHold`、`center(Rect) -> Point`。
+- **錯誤列舉（`autogui::Error`）**：`FailSafe(Point)`、`ImageNotFound`、`UnsupportedPlatform`、`FeatureDisabled(&'static str)`、`InvalidArgument(&'static str)`、`PermissionDenied(&'static str)`、`WindowNotFound`、`Input(String)`、`Screenshot(String)`、`Io(std::io::Error)`。
+- **找圖找不到行為**：預設回傳 `Err(Error::ImageNotFound)`；呼叫 `set_raise_image_not_found(false)` 後改回傳 `Ok(None)` / 空 `Vec`。
 
-不得依賴 Python、PowerShell 或外部 exe 操作視窗。
-
----
-
-## 3. Crate 與 features
-
-```toml
-[package]
-name = "autogui"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
-description = "PyAutoGUI-compatible desktop automation in Rust"
-```
-
-Features：
-
-| feature | 預設 | 作用 |
-|---|---|---|
-| `locate` | 開 | `image` crate 精確模板比對 |
-| `opencv` | 關 | `confidence` 模糊比對；沒開卻傳 confidence → `Error::FeatureDisabled` |
-| `windows-extra` | Win 自動 | 僅文件用，不改變 API |
-
-依賴建議（可等價替換，但公開 API 不變）：
-
-- `enigo`
-- `xcap`（或 `screenshots`）
-- `image`
-- `thiserror`
-- `windows`（target_os = windows）
-- 可選：`opencv`（feature `opencv`）
-
----
-
-## 4. 座標、型別、錯誤
-
-### 4.1 座標系
-
-- 原點：主螢幕左上 `(0, 0)`
-- X 向右增加，Y 向下增加
-- 單位：實體像素（不要自動除 Retina scale；截圖與點擊必須同一座標系）
-- 型別：`i32`
-
-### 4.2 公開型別
-
-```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Point { pub x: i32, pub y: i32 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Size { pub width: i32, pub height: i32 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Box {
-    pub left: i32,
-    pub top: i32,
-    pub width: i32,
-    pub height: i32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MouseButton { Left, Middle, Right }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollDirection { Vertical, Horizontal }
-
-pub fn center(b: Box) -> Point; // (left + width/2, top + height/2)
-```
-
-`Box` 必須能轉成 region `(left, top, width, height)`。
-
-### 4.3 錯誤
-
-```rust
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("fail-safe triggered at corner {0:?}")]
-    FailSafe(Point),
-    #[error("image not found")]
-    ImageNotFound,
-    #[error("unsupported platform")]
-    UnsupportedPlatform,
-    #[error("feature disabled: {0}")]
-    FeatureDisabled(&'static str),
-    #[error("invalid argument: {0}")]
-    InvalidArgument(&'static str),
-    #[error("permission denied: {0}")]
-    PermissionDenied(&'static str),
-    #[error("window not found")]
-    WindowNotFound,
-    #[error("input backend: {0}")]
-    Input(String),
-    #[error("screenshot: {0}")]
-    Screenshot(String),
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
-```
-
-找圖找不到：**回傳 `Err(Error::ImageNotFound)`**，不要回 `Ok(None)`（對齊 PyAutoGUI ≥ 0.9.41 預設）。  
-另提供：
-
-```rust
-impl AutoGui {
-    pub fn set_raise_image_not_found(&mut self, yes: bool);
-}
-```
-
-`false` 時 locate 類改回 `Ok(None)` / 空 Vec。
-
-### 4.4 Settings
-
-不要用行程級可變全域當唯一入口。主 API 是 `AutoGui` 實例。
+### 7.3 `Settings` 與 Fail-Safe / Pause 規則
 
 ```rust
 pub struct Settings {
-    pub pause: Duration,          // 預設 100ms
-    pub failsafe: bool,           // 預設 true
+    pub pause: Duration,             // 預設 100ms（MCP Session 預設 25ms，內部驗證明細用 PauseGuard::zero）
+    pub failsafe: bool,              // 預設 true
     pub failsafe_points: Vec<Point>, // 預設主螢幕四角
-    pub minimum_duration: Duration,  // 預設 0；duration 小於此視為瞬間移動
-    pub darwin_catch_up: Duration,   // 預設 10ms；僅 macOS 在事件後額外睡
-}
-
-impl Default for Settings { /* 如上 */ }
-
-pub struct AutoGui { /* 私有 */ }
-
-impl AutoGui {
-    pub fn new() -> Result<Self>;
-    pub fn with_settings(settings: Settings) -> Result<Self>;
-    pub fn settings(&self) -> &Settings;
-    pub fn settings_mut(&mut self) -> &mut Settings;
+    pub minimum_duration: Duration,  // 預設 0；小於此值視為瞬間移動
+    pub darwin_catch_up: Duration,   // 預設 10ms；僅 macOS 事件後額外睡
 }
 ```
 
-每次 **會送出輸入、截圖、改視窗、找圖掃描** 的公開方法結尾：
+每次會送出輸入、截圖、改視窗或找圖掃描的公開方法：
+1. 若 `failsafe` 開啟，檢查目前滑鼠位置是否命中 `failsafe_points`，命中則回傳 `Err(Error::FailSafe(pos))`（進行中的按鍵/滑鼠按住仍需釋放清理）。
+2. 依設定執行 `thread::sleep(pause)`（MCP 內部非變異驗證與輪詢以 `PauseGuard::zero` 暫停 sleep 但**保留 fail-safe 檢查**）。
 
-1. 若 `failsafe`：讀滑鼠位置，落在任一 failsafe point（含 0px 容差，點即觸發）→ `Err(FailSafe)`。
-2. `thread::sleep(pause)`。
-3. 若 macOS：再睡 `darwin_catch_up`。
+### 7.4 滑鼠、Tween 與鍵盤 API
 
-`position()` / `size()` / `on_screen()` **不**睡 pause（對齊「讀狀態」），但仍建議做 failsafe 可配置；v1 規定：**只有寫入類與 locate/screenshot 睡 pause**。
+- **Tween**：支援 `linear` 及完整 `ease_{in,out,in_out}_{quad,cubic,quart,quint,sine,expo,circ,elastic,back,bounce}`。
+- **滑鼠方法**：`size`、`position`、`on_screen`、`move_to`、`move_rel`、`move_to_xy`、`move_to_display`、`drag_to`、`drag_rel`、`click`、`click_xy`、`click_button`、`click_ex`、`double_click`、`triple_click`、`right_click`、`middle_click`、`mouse_down`、`mouse_up`、`scroll`、`hscroll`、`scroll_at`。
+- **鍵盤方法**：`write`（含 deprecated `typewrite` 別名）、`press`、`press_times`、`key_down`、`key_up`、`hotkey`、`hold`（回傳 `KeyHold<'_>` 於 `Drop` 時釋放按鍵）。支援 `a–z`、`0–9`、`enter/return`、`tab`、`space`、`backspace`、`delete`、`esc/escape`、方向鍵、`home/end/pageup/pagedown`、修飾鍵、`f1–f24`、`insert`、`printscreen`、`pause`、`sleep` 及媒體鍵，同時匯出 `autogui::normalize(key: &str)` 供 MCP 預檢。
 
----
+### 7.5 截圖、顯示器與找圖 API
 
-## 5. 螢幕與滑鼠
+- **截圖**：`screenshot`、`screenshot_region`、`screenshot_display_region`、`screenshot_to_file`、`pixel`、`pixel_matches_color`。
+- **顯示器（`Display`）**：`Display::all()`、`validate()`、`bounds()`、`name()`、`friendly_name()`、`is_primary()`。任何拓撲變更均使舊 `Display` 快照驗證失敗（Fail-Closed）。
+- **找圖（`LocateOptions`）**：支援 `grayscale`、`confidence`（需 `opencv` feature，底層以純 Rust FFT + 整數積分圖計算標準化互相關並逐一直接驗證）、`region`、`min_search_time`。`locate_all` 預設對 IoU > 0.3 的重疊結果進行非極大值抑制。
 
-### 5.1 查詢
+### 7.6 Windows 視窗控制 API
 
-```rust
-impl AutoGui {
-    pub fn size(&self) -> Result<Size>;           // 主螢幕
-    pub fn position(&self) -> Result<Point>;      // 滑鼠
-    pub fn on_screen(&self, x: i32, y: i32) -> Result<bool>;
-}
-```
-
-### 5.2 Tween
-
-內建與 PyTweening 對齊的 easing，參數 `t ∈ [0, 1]` → `[0, 1]`：
-
-- `linear`
-- `ease_in_quad` / `ease_out_quad` / `ease_in_out_quad`
-- `ease_in_cubic` / `ease_out_cubic` / `ease_in_out_cubic`
-- `ease_in_quart` / `ease_out_quart` / `ease_in_out_quart`
-- `ease_in_quint` / `ease_out_quint` / `ease_in_out_quint`
-- `ease_in_sine` / `ease_out_sine` / `ease_in_out_sine`
-- `ease_in_expo` / `ease_out_expo` / `ease_in_out_expo`
-- `ease_in_circ` / `ease_out_circ` / `ease_in_out_circ`
-- `ease_in_elastic` / `ease_out_elastic` / `ease_in_out_elastic`
-- `ease_in_back` / `ease_out_back` / `ease_in_out_back`
-- `ease_in_bounce` / `ease_out_bounce` / `ease_in_out_bounce`
-
-```rust
-pub type Tween = fn(f64) -> f64;
-```
-
-`move_to` 預設 `linear`。duration=0 或低於 `minimum_duration`：一次跳到終點。  
-中間幀：至少每 16ms 送一個絕對座標。macOS drag 禁止 duration=0（強制最少 0.1s）。
-
-### 5.3 移動與拖曳
-
-```rust
-impl AutoGui {
-    pub fn move_to(&mut self, x: i32, y: i32, duration: Duration, tween: Tween) -> Result<()>;
-    pub fn move_rel(&mut self, dx: i32, dy: i32, duration: Duration, tween: Tween) -> Result<()>;
-    pub fn drag_to(&mut self, x: i32, y: i32, duration: Duration, tween: Tween, button: MouseButton) -> Result<()>;
-    pub fn drag_rel(&mut self, dx: i32, dy: i32, duration: Duration, tween: Tween, button: MouseButton) -> Result<()>;
-}
-```
-
-便利函式（duration=0、linear、左鍵）必須提供，名稱：
-
-- `move_to_instant(x, y)`
-- `click_at(x, y)` 等可放在 `prelude` 或 impl 預設參數風格的 overload。
-
-Rust 沒有預設參數：用額外方法或 builder。規格要求最少這組便利方法：
-
-```rust
-pub fn move_to_xy(&mut self, x: i32, y: i32) -> Result<()>; // duration 0
-pub fn click(&mut self) -> Result<()>;
-pub fn click_xy(&mut self, x: i32, y: i32) -> Result<()>;
-pub fn click_button(&mut self, button: MouseButton) -> Result<()>;
-pub fn double_click(&mut self) -> Result<()>;
-pub fn triple_click(&mut self) -> Result<()>;
-pub fn right_click(&mut self) -> Result<()>;
-pub fn middle_click(&mut self) -> Result<()>;
-```
-
-### 5.4 點擊細節
-
-```rust
-pub fn click_ex(
-    &mut self,
-    x: Option<i32>,
-    y: Option<i32>,
-    clicks: u32,
-    interval: Duration,
-    button: MouseButton,
-) -> Result<()>;
-```
-
-規則：
-
-- `x`/`y` 皆 Some：先 `move_to` 再點。
-- 皆 None：在現位置點。
-- 只給一個：`InvalidArgument`。
-- `clicks` 次，間隔 `interval`。
-- 每次 click = down + up。
-
-```rust
-pub fn mouse_down(&mut self, button: MouseButton) -> Result<()>;
-pub fn mouse_up(&mut self, button: MouseButton) -> Result<()>;
-pub fn scroll(&mut self, clicks: i32) -> Result<()>;          // 正=上
-pub fn hscroll(&mut self, clicks: i32) -> Result<()>;
-pub fn scroll_at(&mut self, clicks: i32, x: i32, y: i32) -> Result<()>;
-```
-
----
-
-## 6. 鍵盤
-
-鍵名對齊 `pyautogui.KEYBOARD_KEYS`（小寫字串）。v1 必支援：
-
-```
-a–z, 0–9
-enter, return, tab, space, backspace, delete, esc, escape
-up, down, left, right
-home, end, pageup, pagedown
-shift, shiftright, ctrl, ctrlright, alt, altright, cmd / win / meta
-capslock, numlock, scrolllock
-f1–f24
-printscreen, insert, pause, sleep
-volumedown, volumeup, volumemute
-```
-
-`cmd`、`win`、`meta`、`command` 視為同一修飾鍵（依 OS 對應 Super/Win/Command）。
-
-```rust
-impl AutoGui {
-    pub fn write(&mut self, text: &str, interval: Duration) -> Result<()>;
-    pub fn press(&mut self, key: &str) -> Result<()>;
-    pub fn press_times(&mut self, key: &str, presses: u32, interval: Duration) -> Result<()>;
-    pub fn key_down(&mut self, key: &str) -> Result<()>;
-    pub fn key_up(&mut self, key: &str) -> Result<()>;
-    pub fn hotkey(&mut self, keys: &[&str]) -> Result<()>;
-    pub fn hold(&mut self, keys: &[&str]) -> Result<KeyHold<'_>>;
-}
-
-pub struct KeyHold<'a> { /* Drop 時 key_up 全部 */ }
-```
-
-規則：
-
-- `write`：可印字元走文字輸入（處理 Unicode，不要拆成美式鍵盤掃描碼亂打）。`\n` = Enter，`\t` = Tab。
-- `hotkey(['ctrl','c'])`：依序 down，反序 up。
-- 未知鍵名：`InvalidArgument`。
-- `hold` 用 RAII，panic 也要盡力釋放（Drop）。
-
----
-
-## 7. 截圖與找圖
-
-### 7.1 截圖
-
-```rust
-pub struct Screenshot {
-    pub width: u32,
-    pub height: u32,
-    // RGB8 像素，row-major
-}
-
-impl AutoGui {
-    pub fn screenshot(&mut self) -> Result<Screenshot>;
-    pub fn screenshot_region(&mut self, region: Box) -> Result<Screenshot>;
-    pub fn screenshot_to_file<P: AsRef<Path>>(&mut self, path: P) -> Result<Screenshot>;
-    pub fn pixel(&mut self, x: i32, y: i32) -> Result<Rgb>;
-    pub fn pixel_matches_color(&mut self, x: i32, y: i32, color: Rgb, tolerance: u8) -> Result<bool>;
-}
-```
-
-`pixel_matches_color`：每個通道 `|a-b| <= tolerance`。
-
-`Screenshot` 必須能：
-
-- `save(path)`
-- `get_pixel(x, y) -> Rgb`
-- 轉成找圖 haystack
-
-### 7.2 找圖參數
-
-```rust
-pub struct LocateOptions {
-    pub grayscale: bool,          // 預設 false
-    pub confidence: Option<f32>,  // 0.0–1.0；None = 精確匹配
-    pub region: Option<Box>,
-    pub min_search_time: Duration, // 預設 0；>0 時重試直到超時或找到
-}
-
-impl Default for LocateOptions { /* ... */ }
-```
-
-```rust
-impl AutoGui {
-    pub fn locate(&self, needle: &Screenshot, haystack: &Screenshot, opt: &LocateOptions) -> Result<Box>;
-    pub fn locate_all(&self, needle: &Screenshot, haystack: &Screenshot, opt: &LocateOptions) -> Result<Vec<Box>>;
-    pub fn locate_on_screen<P: AsRef<Path>>(&mut self, image: P, opt: &LocateOptions) -> Result<Box>;
-    pub fn locate_all_on_screen<P: AsRef<Path>>(&mut self, image: P, opt: &LocateOptions) -> Result<Vec<Box>>;
-    pub fn locate_center_on_screen<P: AsRef<Path>>(&mut self, image: P, opt: &LocateOptions) -> Result<Point>;
-    pub fn click_image<P: AsRef<Path>>(&mut self, image: P, opt: &LocateOptions) -> Result<Point>;
-}
-```
-
-也要接受已載入的 `Screenshot` 當 needle，避免只能吃檔案。
-
-行為：
-
-- 精確模式（`confidence is None`）：逐像素 RGB 全等（grayscale 時比亮度）。
-- `confidence is Some`：需 `opencv` feature，使用標準化互相關或 template match；分數 < confidence → 當沒找到。
-- `locate_all` 必須抑制重疊（預設：重疊 IoU > 0.3 的重複框丟掉，留分數高者；精確模式留先掃到的）。
-- `click_image`：`locate_center_on_screen` + `click_xy`。
-- region 超出螢幕：裁切到交集；交集為空 → `InvalidArgument`。
-- needle 大於 haystack → `InvalidArgument`。
-
-效能目標（非硬門檻，寫進 README）：
-
-- 1920×1080 截圖 < 200ms
-- 精確 locate 小模板（≤80×40）於 1920×1080 < 2s
-
----
-
-## 8. Windows 視窗控制
-
-### 8.1 查詢函式
-
-```rust
-impl AutoGui {
-    pub fn get_all_windows(&self) -> Result<Vec<Window>>;
-    pub fn get_all_titles(&self) -> Result<Vec<String>>;
-    pub fn get_active_window(&self) -> Result<Option<Window>>;
-    pub fn get_windows_with_title(&self, title: &str) -> Result<Vec<Window>>;
-    pub fn get_windows_at(&self, x: i32, y: i32) -> Result<Vec<Window>>;
-}
-```
-
-規則：
-
-- 只回 **可見** 視窗（`IsWindowVisible` 且面積 > 0，排除 tool window 可選，v1：可見且有標題或有面積都列入；`get_all_titles` 可含空字串，與 PyGetWindow 相同）。
-- `get_windows_with_title`：**子字串、大小寫敏感**（對齊 PyGetWindow `title in titlebar`）。另提供：
-
-```rust
-pub fn get_windows_with_title_ci(&self, title: &str) -> Result<Vec<Window>>; // 大小寫不敏感，額外 API
-```
-
-- `get_windows_at`：視窗矩形含該點（含邊）。
-- 非 Windows：全部回 `Err(UnsupportedPlatform)`。
-- `Window` 可 clone；內部持有 `HWND`（`isize`）。視窗已銷毀後的方法回 `WindowNotFound`。
-
-### 8.2 Window
-
-```rust
-pub struct Window { /* HWND + 快取標題可失效 */ }
-
-impl Window {
-    pub fn title(&self) -> Result<String>;
-    pub fn hwnd(&self) -> isize;
-
-    pub fn left(&self) -> Result<i32>;
-    pub fn top(&self) -> Result<i32>;
-    pub fn right(&self) -> Result<i32>;
-    pub fn bottom(&self) -> Result<i32>;
-    pub fn width(&self) -> Result<i32>;
-    pub fn height(&self) -> Result<i32>;
-    pub fn size(&self) -> Result<Size>;
-    pub fn box_rect(&self) -> Result<Box>;
-    pub fn topleft(&self) -> Result<Point>;
-    pub fn center(&self) -> Result<Point>;
-    pub fn area(&self) -> Result<i64>;
-
-    pub fn is_minimized(&self) -> Result<bool>;
-    pub fn is_maximized(&self) -> Result<bool>;
-    pub fn is_active(&self) -> Result<bool>;
-
-    pub fn activate(&self) -> Result<()>;
-    pub fn maximize(&self) -> Result<()>;
-    pub fn minimize(&self) -> Result<()>;
-    pub fn restore(&self) -> Result<()>;
-    pub fn close(&self) -> Result<()>; // WM_CLOSE，可能被對話框擋住
-    pub fn hide(&self) -> Result<()>;
-    pub fn show(&self) -> Result<()>;
-
-    pub fn move_to(&self, left: i32, top: i32) -> Result<()>;
-    pub fn move_rel(&self, dx: i32, dy: i32) -> Result<()>;
-    pub fn resize_to(&self, width: i32, height: i32) -> Result<()>;
-    pub fn resize_rel(&self, dw: i32, dh: i32) -> Result<()>;
-}
-```
-
-幾何一律用 `GetWindowRect` 的螢幕座標（含邊框）。  
-`activate` 失敗（被前景鎖定）必須回 `PermissionDenied("SetForegroundWindow")`，禁止靜默失敗。  
-`resize_to` / `move_to` 對最大化視窗：先 `restore` 再改位置，或文件註明「最大化時 SetWindowPos 可能被忽略」——規格選定：**先 restore 再套用**，行為可預測。
-
-視窗方法也要跑 pause（改狀態算寫入）。fail-safe 在呼叫當下檢查滑鼠。
-
----
-
-## 9. 目錄結構
-
-```text
-autogui-rs/
-  AGENTS.md
-  SPEC.md
-  README.md
-  CHANGELOG.md
-  Cargo.toml
-  src/
-    lib.rs              // 重匯出公開 API
-    error.rs
-    types.rs
-    settings.rs
-    tween.rs
-    failsafe.rs
-    gui.rs              // AutoGui
-    mouse.rs
-    keyboard.rs
-    keys.rs             // 鍵名表
-    screen.rs           // size/position/screenshot/pixel
-    locate.rs
-    window.rs           // 跨平台 stub
-    window_win.rs       // cfg(windows)
-  examples/
-    cheat_sheet.rs
-    spiral_drag.rs
-  tests/
-    tween_failsafe.rs
-    locate_synthetic.rs // 用生成圖，不碰真實螢幕
-    keys.rs
-```
-
-`lib.rs` 保持薄。禁止把 Win32 呼叫塞進 `gui.rs`。
-
----
-
-## 10. 測試規格
-
-### 10.1 必須有的單元測試（不碰真實 GUI）
-
-| 測試 | 斷言 |
-|---|---|
-| tween 邊界 | f(0)=0, f(1)=1（elastic/back/bounce 允許短暫越界，但 0/1 端點固定） |
-| center(Box) | 偶數寬高無條件捨去與 Py 一致（整數除法） |
-| failsafe 幾何 | 四角點命中、離角 1px 不命中 |
-| pixel tolerance | (10,10,10) vs (12,8,10) tolerance 2 → true；1 → false |
-| locate 合成圖 | 紅底 200×200 中放 10×10 藍塊，locate 回正確 Box |
-| locate 找不到 | ImageNotFound |
-| locate_all 兩個不相鄰塊 | 長度 2 |
-| 鍵名表 | enter/esc/cmd/win 可解析 |
-| 熱鍵順序 | 用 mock backend 記錄 down/up 順序為 ctrl down, c down, c up, ctrl up |
-
-### 10.2 Mock 後端
-
-`AutoGui` 內部 trait：
-
-```rust
-pub(crate) trait Backend {
-    fn mouse_pos(&self) -> Result<Point>;
-    fn move_mouse(&mut self, p: Point) -> Result<()>;
-    fn button(&mut self, b: MouseButton, down: bool) -> Result<()>;
-    fn scroll(&mut self, dy: i32, dx: i32) -> Result<()>;
-    fn key(&mut self, key: &str, down: bool) -> Result<()>;
-    fn text(&mut self, s: &str) -> Result<()>;
-    fn screen_size(&self) -> Result<Size>;
-    fn capture(&self, region: Option<Box>) -> Result<Screenshot>;
-}
-```
-
-單元測試注入 `FakeBackend`。正式 `new()` 用 OS backend。
-
-### 10.3 Live 測試（`#[ignore]`）
-
-- 移動滑鼠到 (50,50) 再讀 position，容差 2px（DPI/加速可能造成偏差；若 OS 加速干擾，測試文件註明並用相對移動）。
-- Windows only：開 `notepad.exe`，`get_windows_with_title("Untitled")` 或當地語系標題，`resize_to(640,480)`，讀 size 容差 20px（邊框）。測完 `close()`。
-
-環境變數：`AUTOGUI_LIVE=1`。
-
----
-
-## 11. 安全與權限
-
-- README 必須用粗體寫：預設 fail-safe 開啟；測試時把滑鼠甩到角落可中止。
-- 範例禁止 `failsafe = false`，除非範例檔名含 `unsafe`。
-- macOS README：要開輔助使用權限。
-- Linux README：X11 通常可動；Wayland 可能要 uinput 群組或失敗。
-- Windows README：部分全螢幕遊戲/系統視窗 `SetForegroundWindow` 會失敗。
-- 本庫可用於 RPA / 測試；文件不得教導規避防作弊或未授權操作他人電腦。
-
----
-
-## 12. README 最低內容
-
-1. 安裝：`autogui = "0.1"`
-2. 20 行 cheat sheet（對應 SPEC 成功標準）
-3. Features 表
-4. 平台限制（視窗僅 Windows）
-5. Fail-safe
-6. Live test 指令
-7. 與 PyAutoGUI 差異表（見 §13）
-
----
-
-## 13. 與 PyAutoGUI 的刻意差異
-
-| PyAutoGUI | autogui-rs |
-|---|---|
-| 模組級全域 `PAUSE`/`FAILSAFE` | `AutoGui.settings` |
-| 預設參數很多 | 便利方法 + `*_ex` / `LocateOptions` |
-| locate 可回 None（舊版） | 預設 `ImageNotFound` |
-| PIL.Image | `Screenshot` |
-| 視窗屬性可直接賦值 `win.width = 100` | 只用 `resize_to` / `move_to` |
-| `typewrite` | `write`（保留 `typewrite` 為 `write` 的 deprecated alias 函式） |
-| 訊息框 | 不做 |
-| 僅主螢幕 | 相同 |
-
-允許 `pub fn typewrite(...)` 轉呼叫 `write`。
-
----
-
-## 14. 里程碑（Grok Build 必須按序）
-
-**M0 — 骨架（0.5h）**  
-workspace、空模組、`cargo test` 綠、FakeBackend trait。
-
-**M1 — 純邏輯**  
-types / tween / failsafe / Settings。測試齊。
-
-**M2 — 輸入**  
-mouse + keyboard + keys，FakeBackend 測試熱鍵順序與 click_ex。接 enigo。
-
-**M3 — 螢幕**  
-size/position/screenshot/pixel。合成測試 + 真實截圖 smoke（ignore）。
-
-**M4 — 找圖**  
-精確匹配必做。`opencv` feature 可先 stub 成 FeatureDisabled，但 API 要在。合成圖測試必過。
-
-**M5 — Windows 視窗**  
-完整 Win32。非 Windows stub。Notepad live 測試寫好但 ignore。
-
-**M6 — 文件**  
-README、examples/cheat_sheet.rs、CHANGELOG、clipp/fmt 綠。
-
-每個里程碑結束時提交訊息格式：
-
-```
-feat(mN): <one line>
-```
-
----
-
-## 15. 公開 prelude
-
-```rust
-pub use crate::{
-    AutoGui, Settings, Error, Result,
-    Point, Size, Box, Rgb, MouseButton,
-    LocateOptions, Window, Tween,
-    center,
-};
-```
-
-`Box` 與 `std::boxed::Box` 衝突：公開型別名 **`Rect`** 當主名稱，`Box` 作為 `pub type Box = Rect` 保留，README 主推 `Rect`。
-
-修正：程式裡用 `Rect`，Py 對齊別名 `pub type Box = Rect`。
-
----
-
-## 16. Grok Build 驗收清單（agent 自勾）
-
-- [ ] `cargo test` 非 ignored 全過
-- [ ] `cargo clippy --all-targets -- -D warnings` 過
-- [ ] 無 `unwrap`/`expect` 在 `src/` library 路徑（測試可）
-- [ ] 視窗 API 在 Linux 編譯成功
-- [ ] `locate_on_screen` / `get_windows_with_title` 出現在 README
-- [ ] examples 可 `cargo run --example cheat_sheet`（failsafe 開；範例只印 size/position，不亂移滑鼠，或移完移回）
-- [ ] `cheat_sheet` 範例預設 **不要**自動拖曳；spiral_drag 單獨 example 並在檔首註解警告
-
----
-
-## 17. 給 Grok Build 的實作備註
-
-- 先寫 FakeBackend 與測試，再接 enigo，避免沒有實體顯示器時無法開發。
-- HWND 用 `windows::Win32::Foundation::HWND`，對外 `isize`。
-- 列舉視窗時跳過不可見與 `WS_EX_TOOLWINDOW` 可作為過濾；v1 預設：**可見即可**，與 PyGetWindow 接近即可，不追求像素級清單一致。
-- DPI Awareness：Windows 宣告 `PerMonitorV2`（在 README 說明呼叫端 exe 的 DPI 意識會影響座標）。Library 不強行改 process DPI，但 example 可呼叫 `SetProcessDpiAwarenessContext`。
-- 找圖精確模式可用簡單雙迴圈；影像大時可先做 2× 降採樣粗搜再精修，但結果必須與全像素搜尋一致。
-- 禁止在 library 裡 `println!`。
-- 禁止新增 network dependency。
+- **查詢**：`get_all_windows`、`get_all_titles`、`get_active_window`、`get_windows_with_title`（大小寫敏感）、`get_windows_with_title_ci`（大小寫不敏感）、`get_windows_at`。
+- **`Window` 方法**：幾何查詢（`title`、`hwnd`、`left/top/right/bottom/width/height/size/box_rect/topleft/center/area`）、狀態查詢（`is_minimized`、`is_maximized`、`is_active`）、與狀態控制（`activate`、`maximize`、`minimize`、`restore`、`close`、`hide`、`show`、`move_to`、`move_rel`、`resize_to`、`resize_rel`）。
+- **身份與幾何保證**：內部驗證 `HWND` 與起源程序/執行緒身份；`resize_to` / `move_to` 若遇最大化視窗先 `restore` 再套用；`activate` 若遇 Windows 前景鎖定必須明確回傳 `PermissionDenied`。
