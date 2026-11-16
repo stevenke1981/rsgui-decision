@@ -2,10 +2,11 @@
 use super::input::{
     CaptureProof, frames_match_with_tolerance, validate_hotkey, validate_type_text,
 };
+use super::som;
 use super::{
     PauseGuard, Session, active, capture_region, decode, encode_decision_png_base64,
-    load_validated_template, locate_unique_centers, png, rect, screen_region, send_pointer_at,
-    text,
+    encode_decision_png_base64_marked, load_validated_template, locate_unique_centers, png, rect,
+    screen_region, send_pointer_at, text,
 };
 use autogui::{AutoGui, Display, Error, Point, Rect, Result, Screenshot, Window};
 use rsgui_decision_core::{
@@ -459,6 +460,7 @@ impl Session {
             "decision_status" => {
                 let _: super::Empty = decode(args)?;
                 let max_image_dim = parse_max_image_dim()?;
+                let set_of_mark = som::parse_som_enabled()?;
                 let probe;
                 let engine = if let Some(engine) = self.decisions.engine.as_ref() {
                     engine
@@ -481,6 +483,7 @@ impl Session {
                     "provider_ready":engine.has_provider(),
                     "image_resolution":engine.image_resolution(),
                     "max_image_dim":max_image_dim,
+                    "set_of_mark":set_of_mark,
                     "hook":engine.hook_name(),
                     "gemini_decision_1":discovery,
                     "automatic_retries":false,
@@ -676,6 +679,13 @@ impl Session {
                 return Err(error);
             }
         };
+        let som_enabled = match som::parse_som_enabled() {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                self.capture = Some(proof);
+                return Err(error);
+            }
+        };
         let candidates = gui_candidates
             .iter()
             .map(|candidate| Candidate {
@@ -691,7 +701,7 @@ impl Session {
         } else {
             Facts::Unknown
         };
-        let input = DecisionInput {
+        let mut input = DecisionInput {
             goal,
             candidates,
             facts,
@@ -703,8 +713,21 @@ impl Session {
             .as_ref()
             .ok_or(Error::InvalidArgument("decision engine unavailable"))?
             .needs_image(&input);
+        let markers = som::annotate_if_needed(
+            som_enabled,
+            needs_image,
+            gui_candidates
+                .iter()
+                .map(|candidate| candidate.action.local_point()),
+            &mut input.candidates,
+        );
         let image = if needs_image {
-            match encode_decision_png_base64(&proof.frame, max_dim) {
+            let encoded = if markers.is_empty() {
+                encode_decision_png_base64(&proof.frame, max_dim)
+            } else {
+                encode_decision_png_base64_marked(&proof.frame, max_dim, &markers)
+            };
+            match encoded {
                 Ok(data) => Some(data),
                 Err(error) => {
                     self.capture = Some(proof);
@@ -1839,6 +1862,8 @@ mod tests {
         assert!(status_json["gemini_decision_1"]["available"].is_boolean());
         let expected_max_dim = parse_max_image_dim().unwrap();
         assert_eq!(status_json["max_image_dim"], expected_max_dim);
+        let expected_som = som::parse_som_enabled().unwrap();
+        assert_eq!(status_json["set_of_mark"], expected_som);
         if expected_mode == "local" {
             assert!(status_json["image_resolution"].is_null());
         }
@@ -2184,5 +2209,106 @@ mod tests {
             }
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn som_gating_only_annotates_multi_candidate_remote_image_calls() {
+        let gui_cands = vec![
+            GuiCandidate {
+                id: "click_a".into(),
+                description: "Click A".into(),
+                action: GuiAction::Click { x: 25, y: 35 },
+            },
+            GuiCandidate {
+                id: "type_b".into(),
+                description: "Type B".into(),
+                action: GuiAction::TypeText { text: "hi".into() },
+            },
+            GuiCandidate {
+                id: "scroll_c".into(),
+                description: "Scroll C".into(),
+                action: GuiAction::Scroll {
+                    x: 80,
+                    y: 90,
+                    clicks: -3,
+                    horizontal: false,
+                },
+            },
+            GuiCandidate {
+                id: "hotkey_d".into(),
+                description: "Hotkey D".into(),
+                action: GuiAction::Hotkey {
+                    keys: vec!["esc".into()],
+                },
+            },
+        ];
+        let to_cands = |items: &[GuiCandidate]| {
+            items
+                .iter()
+                .map(|c| Candidate {
+                    id: c.id.clone(),
+                    description: c.description.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Disabled via env switch.
+        let mut cands = to_cands(&gui_cands);
+        assert!(
+            som::annotate_if_needed(
+                false,
+                true,
+                gui_cands.iter().map(|c| c.action.local_point()),
+                &mut cands
+            )
+            .is_empty()
+        );
+        assert_eq!(cands[0].description, "Click A");
+
+        // Disabled when needs_image is false.
+        let mut cands = to_cands(&gui_cands);
+        assert!(
+            som::annotate_if_needed(
+                true,
+                false,
+                gui_cands.iter().map(|c| c.action.local_point()),
+                &mut cands
+            )
+            .is_empty()
+        );
+        assert_eq!(cands[0].description, "Click A");
+
+        // Disabled for single candidate.
+        let mut single = to_cands(&gui_cands[..1]);
+        assert!(
+            som::annotate_if_needed(
+                true,
+                true,
+                gui_cands[..1].iter().map(|c| c.action.local_point()),
+                &mut single
+            )
+            .is_empty()
+        );
+        assert_eq!(single[0].description, "Click A");
+
+        // Enabled for >=2 candidates when needs_image is true: only point actions get markers.
+        let mut cands = to_cands(&gui_cands);
+        let markers = som::annotate_if_needed(
+            true,
+            true,
+            gui_cands.iter().map(|c| c.action.local_point()),
+            &mut cands,
+        );
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].index, 1);
+        assert_eq!(markers[0].point, Point::new(25, 35));
+        assert_eq!(markers[1].index, 2);
+        assert_eq!(markers[1].point, Point::new(80, 90));
+        assert_eq!(cands[0].description, "[Marker #1] Click A");
+        assert_eq!(cands[1].description, "Type B");
+        assert_eq!(cands[2].description, "[Marker #2] Scroll C");
+        assert_eq!(cands[3].description, "Hotkey D");
+        assert!(!cands[0].description.contains("25") && !cands[0].description.contains("35"));
+        assert!(!cands[2].description.contains("80") && !cands[2].description.contains("90"));
     }
 }

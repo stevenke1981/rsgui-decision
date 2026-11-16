@@ -10,6 +10,8 @@ use autogui::{
 mod decision;
 #[path = "mcp_input.rs"]
 mod input;
+#[path = "mcp_som.rs"]
+mod som;
 use base64::Engine;
 use input::{CaptureProof, type_chunks};
 use serde::Deserialize;
@@ -69,6 +71,16 @@ pub(super) fn encode_png_base64(frame: &Screenshot) -> Result<String> {
 /// Encodes a compact PNG for remote inference, downscaling proportionally to `max_dim` without
 /// altering the caller-visible `CaptureProof` resolution or coordinates.
 pub(super) fn encode_decision_png_base64(frame: &Screenshot, max_dim: u32) -> Result<String> {
+    encode_decision_png_base64_marked(frame, max_dim, &[])
+}
+
+/// Encodes a compact PNG for remote inference, optionally annotating a copy of the inference
+/// buffer with Set-of-Mark markers without mutating `frame`.
+fn encode_decision_png_base64_marked(
+    frame: &Screenshot,
+    max_dim: u32,
+    markers: &[som::SomMarker],
+) -> Result<String> {
     let expected_len = usize::try_from(frame.width)
         .ok()
         .and_then(|w| {
@@ -97,16 +109,42 @@ pub(super) fn encode_decision_png_base64(frame: &Screenshot, max_dim: u32) -> Re
             &frame.pixels,
         )
         .ok_or(Error::InvalidArgument("invalid frame"))?;
-        let resized = image::imageops::resize(
+        let mut resized = image::imageops::resize(
             &src,
             target_w,
             target_h,
             image::imageops::FilterType::Triangle,
         );
+        if !markers.is_empty() {
+            som::draw_markers(
+                resized.as_mut(),
+                target_w,
+                target_h,
+                frame.width,
+                frame.height,
+                markers,
+            );
+        }
         encode_png_rgb_bytes(
             resized.as_raw(),
             target_w,
             target_h,
+            image::codecs::png::FilterType::Sub,
+        )?
+    } else if !markers.is_empty() {
+        let mut copy = frame.pixels.clone();
+        som::draw_markers(
+            &mut copy,
+            frame.width,
+            frame.height,
+            frame.width,
+            frame.height,
+            markers,
+        );
+        encode_png_rgb_bytes(
+            &copy,
+            frame.width,
+            frame.height,
             image::codecs::png::FilterType::Sub,
         )?
     } else {
@@ -1054,5 +1092,47 @@ mod tests {
             encode_decision_png_base64(&extra_pixels, 1280),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn encode_decision_png_base64_marked_leaves_original_frame_untouched() {
+        let original = Screenshot::solid(200, 100, autogui::Rgb::new(10, 20, 30));
+        let original_pixels = original.pixels.clone();
+        let markers = [
+            som::SomMarker {
+                index: 1,
+                point: Point::new(40, 50),
+            },
+            som::SomMarker {
+                index: 2,
+                point: Point::new(160, 50),
+            },
+        ];
+
+        // Non-downscaled marked copy keeps original untouched while altering encoded output.
+        let same_size_b64 = encode_decision_png_base64_marked(&original, 0, &markers).unwrap();
+        assert_eq!(original.pixels, original_pixels);
+        let same_bytes = base64::engine::general_purpose::STANDARD
+            .decode(same_size_b64)
+            .unwrap();
+        let same_img = image::load_from_memory_with_format(&same_bytes, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(same_img.dimensions(), (200, 100));
+        assert_ne!(same_img.as_raw().as_slice(), original_pixels.as_slice());
+
+        // Downscaled marked copy scales markers to 100x50 and leaves original untouched.
+        let scaled_b64 = encode_decision_png_base64_marked(&original, 100, &markers).unwrap();
+        assert_eq!(original.pixels, original_pixels);
+        let scaled_bytes = base64::engine::general_purpose::STANDARD
+            .decode(scaled_b64)
+            .unwrap();
+        let scaled_img =
+            image::load_from_memory_with_format(&scaled_bytes, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgb8();
+        assert_eq!(scaled_img.dimensions(), (100, 50));
+        assert!(scaled_img.pixels().any(|p| p.0 == [255, 32, 32]));
+        assert!(scaled_img.pixels().any(|p| p.0 == [255, 255, 255]));
     }
 }
