@@ -19,6 +19,33 @@ The existing initialization/cancellation/connection lifecycle is retained.
    while still returning a fresh `capture_id`).
 4. Inspect the resulting image and use its new `capture_id` for the next step.
 
+### Phase 3 fast path (21 tools)
+
+Agent round-trips (5–30 s of model time each) dominate end-to-end latency, so the
+bundled Skill teaches: `windows_list` once with a broad title (check the returned
+`title` for the right tab before typing) -> one `decision_select` per step
+(`activate: true`, `capture_id` omitted, one candidate, up to 8 `follow_up`,
+`return_image: false` on intermediate steps) -> `decision_wait` after submitting a
+long job. Skills require Gemini 4 Hydrogen Medium or higher.
+
+`decision_wait {target, display?, capture_id?, watch_region?, mode?, timeout_ms?,
+stable_ms?, poll_ms?, return_image?}` sends no input and never activates. It blocks
+server-side until the window (or `watch_region`) changes then settles
+(`mode: "change_then_settle"`, default) or only settles (`"settle"`), or times out
+(`timeout_ms` 50..=60000 default 20000, `stable_ms` 25..=5000 default 500,
+`poll_ms` 5..=500 default 100), honoring cancellation. A given `capture_id` is the
+baseline; otherwise a fresh frame is. It returns `outcome`
+(`changed`/`settled`/`timeout`), `changed`, `elapsed_ms`, a fresh `capture_id` and
+PNG (unless `return_image: false`), replacing host `schedule` timers and
+`decision_observe` polling.
+
+Also in Phase 3: wait `changed` is computed exactly (small `watch_region` changes
+are detected); `watch_region` is validated against the baseline frame before any
+input; decision-path input no longer pays a hidden 25 ms pause per keystroke batch.
+Baseline (old version, agy, one Flow image): 228.7 s, 14 MCP calls, two 15 s
+`schedule` timers. Phase 3 after: pending live agy run. Perf harness:
+`cargo test --release -p rsgui-agent perf_ -- --ignored --nocapture`.
+
 Example `decision_step` payload (`decision_evaluate` takes the flat `request`
 object without `"request"` or `"wait"`):
 

@@ -9,7 +9,7 @@ use std::sync::{
     mpsc,
 };
 
-pub(crate) const NAMES: &[&str] = &[
+pub const NAMES: &[&str] = &[
     "session_status",
     "displays_list",
     "display_capture",
@@ -30,10 +30,11 @@ pub(crate) const NAMES: &[&str] = &[
     "decision_step",
     "decision_select",
     "decision_status",
+    "decision_wait",
 ];
 static DEFINITIONS: OnceLock<Value> = OnceLock::new();
 
-pub(crate) fn definitions() -> &'static Value {
+pub fn definitions() -> &'static Value {
     DEFINITIONS.get_or_init(|| {
         let mut tools: Vec<Value> = serde_json::from_str(include_str!("mcp_tools.json"))
             .expect("embedded native tool schema");
@@ -43,7 +44,7 @@ pub(crate) fn definitions() -> &'static Value {
         Value::Array(tools)
     })
 }
-pub(crate) trait Handler {
+pub trait Handler {
     fn call(&mut self, name: &str, args: Value, check: &dyn Fn() -> Result<()>) -> Result<Value>;
 }
 
@@ -243,7 +244,7 @@ fn discard_line(reader: &mut impl BufRead, limit: usize) -> std::io::Result<bool
     }
 }
 
-pub(crate) fn run(handler: impl Handler) -> Result<()> {
+pub fn run(handler: impl Handler) -> Result<()> {
     let interrupts = Arc::new(Interrupts::default());
     let reader_state = interrupts.clone();
     let output = Arc::new(Mutex::new(std::io::stdout()));

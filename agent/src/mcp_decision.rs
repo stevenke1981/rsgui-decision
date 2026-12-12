@@ -25,6 +25,7 @@ pub(super) const NAMES: &[&str] = &[
     "decision_step",
     "decision_select",
     "decision_status",
+    "decision_wait",
 ];
 
 #[derive(Default)]
@@ -176,6 +177,98 @@ impl WaitPolicy {
         }
         Ok(self)
     }
+}
+
+fn default_passive_mode() -> WaitMode {
+    WaitMode::ChangeThenSettle
+}
+fn default_passive_timeout_ms() -> u64 {
+    20_000
+}
+fn default_passive_stable_ms() -> u64 {
+    500
+}
+fn default_passive_poll_ms() -> u64 {
+    100
+}
+
+/// Passive `decision_wait`: no input, no activation; waits for pixels to change and/or settle.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PassiveWait {
+    target: String,
+    display: Option<String>,
+    capture_id: Option<String>,
+    watch_region: Option<WatchRegion>,
+    #[serde(default = "default_passive_mode")]
+    mode: WaitMode,
+    #[serde(default = "default_passive_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_passive_stable_ms")]
+    stable_ms: u64,
+    #[serde(default = "default_passive_poll_ms")]
+    poll_ms: u64,
+    /// change_then_settle only: give up with `not_started` if no change appears this soon.
+    start_timeout_ms: Option<u64>,
+    #[serde(default = "default_return_image")]
+    return_image: bool,
+}
+
+impl PassiveWait {
+    /// Resolved start deadline: explicit value, else min(8000, timeout_ms) in
+    /// change_then_settle; rejected in settle mode, where there is no change phase.
+    fn start_timeout(&self) -> Result<Option<Duration>> {
+        match (self.mode, self.start_timeout_ms) {
+            (WaitMode::Settle, Some(_)) => Err(Error::InvalidArgument(
+                "decision_wait: start_timeout_ms requires mode change_then_settle",
+            )),
+            (WaitMode::Settle, None) => Ok(None),
+            (WaitMode::ChangeThenSettle, Some(ms)) if !(50..=self.timeout_ms).contains(&ms) => Err(
+                Error::InvalidArgument("decision_wait: start_timeout_ms must be 50..=timeout_ms"),
+            ),
+            (WaitMode::ChangeThenSettle, Some(ms)) => Ok(Some(Duration::from_millis(ms))),
+            (WaitMode::ChangeThenSettle, None) => {
+                Ok(Some(Duration::from_millis(self.timeout_ms.min(8000))))
+            }
+        }
+    }
+
+    fn policy(&self) -> Result<WaitPolicy> {
+        if !(50..=60_000).contains(&self.timeout_ms)
+            || !(25..=5000).contains(&self.stable_ms)
+            || !(5..=500).contains(&self.poll_ms)
+            || self.poll_ms > self.stable_ms
+            || self.stable_ms >= self.timeout_ms
+        {
+            return Err(Error::InvalidArgument(
+                "decision_wait: timeout 50..60000, stable 25..5000, poll 5..500 milliseconds; poll <= stable < timeout",
+            ));
+        }
+        if let Some(region) = self.watch_region
+            && (region.left < 0 || region.top < 0 || region.width <= 0 || region.height <= 0)
+        {
+            return Err(Error::InvalidArgument(
+                "wait watch_region must have non-negative origin and positive size",
+            ));
+        }
+        Ok(WaitPolicy {
+            timeout_ms: self.timeout_ms,
+            stable_ms: self.stable_ms,
+            poll_ms: self.poll_ms,
+            allow_hover: false,
+            allow_caret_drift: true,
+            watch_region: self.watch_region,
+            mode: self.mode,
+        })
+    }
+}
+
+/// Rejects a watch_region that cannot fit the proof's frame before any input is attempted.
+fn validate_watch_region_for_proof(proof: &CaptureProof, wait: &WaitPolicy) -> Result<()> {
+    if let Some(region) = wait.watch_region {
+        region.validate_for_frame(proof.frame.width, proof.frame.height)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -608,6 +701,10 @@ impl Session {
                 self.decisions.pending = None;
                 let request: Step = decode(args)?;
                 let wait = request.wait.validate()?;
+                // Fail before evaluation (and any provider call) when the region cannot fit.
+                if let Some(proof) = self.capture.as_ref() {
+                    validate_watch_region_for_proof(proof, &wait)?;
+                }
                 let (evaluation, chosen) =
                     self.evaluate_with_drift(request.request, wait.allow_caret_drift, check)?;
                 if let Some((capture_id, target, candidate)) = chosen {
@@ -624,6 +721,12 @@ impl Session {
                 self.decisions.pending = None;
                 let request: SelectRequest = decode(args)?;
                 self.select(request, check)
+            }
+            "decision_wait" => {
+                // A new capture supersedes any stored decision; no input is ever sent here.
+                self.decisions.pending = None;
+                let request: PassiveWait = decode(args)?;
+                self.passive_wait(request, check)
             }
             _ => Err(Error::InvalidArgument("unknown decision tool")),
         }
@@ -966,6 +1069,7 @@ impl Session {
                 for step in &request.follow_up {
                     step.validate_against_proof(proof)?;
                 }
+                validate_watch_region_for_proof(proof, &wait)?;
             }
             let proof = self.capture.take().ok_or(Error::InvalidArgument(
                 "capture/observe the selected window first",
@@ -994,6 +1098,7 @@ impl Session {
             for step in &request.follow_up {
                 step.validate_against_proof(&proof)?;
             }
+            validate_watch_region_for_proof(&proof, &wait)?;
             proof
         };
 
@@ -1131,7 +1236,7 @@ impl Session {
             .native(&target, &proof.id, wait.allow_hover);
         self.capture = Some(proof);
         self.decisions.action_attempts += 1;
-        let primary_receipt = match self.call(name, action_args, check) {
+        let primary_receipt = match self.call_decision_input(name, action_args, check) {
             Ok(value) => value,
             Err(error) => {
                 self.capture = None;
@@ -1259,7 +1364,7 @@ impl Session {
                             self.verify_follow_up_active_bounds(target, expected_bounds, check)?;
                         }
                         self.decisions.action_attempts += 1;
-                        self.call(
+                        self.call_decision_input(
                             "hotkey_passive",
                             json!({"target": target, "keys": keys}),
                             check,
@@ -1268,7 +1373,7 @@ impl Session {
                     self.verify_follow_up_active_bounds(target, expected_bounds, check)?;
                 }
                 self.decisions.action_attempts += 1;
-                self.call(
+                self.call_decision_input(
                     "type_text_passive",
                     json!({"target": target, "text": text}),
                     check,
@@ -1276,7 +1381,7 @@ impl Session {
             }
             FollowUpAction::Hotkey { keys, .. } => {
                 self.decisions.action_attempts += 1;
-                self.call(
+                self.call_decision_input(
                     "hotkey_passive",
                     json!({"target": target, "keys": keys}),
                     check,
@@ -1444,6 +1549,10 @@ impl Session {
         recheck: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Value> {
+        // Region bounds are checked before the proof is consumed or any input is attempted.
+        if let Some(proof) = self.capture.as_ref() {
+            validate_watch_region_for_proof(proof, &wait)?;
+        }
         let proof = self.capture.take().ok_or(Error::InvalidArgument(
             "observation was invalidated; observe/evaluate again",
         ))?;
@@ -1470,7 +1579,7 @@ impl Session {
         self.capture = Some(proof);
         self.decisions.action_attempts += 1;
         let started = Instant::now();
-        let action = match self.call(name, args, check) {
+        let action = match self.call_decision_input(name, args, check) {
             Ok(value) => value,
             Err(error) => {
                 self.capture = None;
@@ -1596,6 +1705,16 @@ impl Session {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Frame, bool, bool, u64)> {
         let mut machine = FrameWaitMachine::new(policy, Instant::now());
+        self.run_wait_machine(&mut machine, target, display, check)
+    }
+
+    fn run_wait_machine(
+        &mut self,
+        machine: &mut FrameWaitMachine,
+        target: &str,
+        display: Option<&str>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Frame, bool, bool, u64)> {
         loop {
             let frame = self.passive_frame(target, display, check)?;
             match machine.step(frame, Instant::now())? {
@@ -1606,61 +1725,197 @@ impl Session {
                     samples,
                 } => return Ok((frame, settled, changed, samples)),
                 WaitStep::Continue { sleep_for } => {
+                    // Sliced sleep keeps MCP cancellation responsive for long poll intervals.
                     check()?;
-                    std::thread::sleep(sleep_for);
+                    sleep_checked(sleep_for, check)?;
                 }
             }
         }
     }
+
+    /// Runs keyboard decision input with AutoGui's per-call pause disabled. Every decision
+    /// action is followed by a pixel wait (or a checked follow-up step), so the fixed 25 ms
+    /// post-input sleep per hotkey/32-character chunk only adds latency here.
+    fn call_decision_input(
+        &mut self,
+        name: &str,
+        args: Value,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        if !matches!(name, "hotkey_passive" | "type_text_passive") {
+            return self.call(name, args, check);
+        }
+        let saved = self
+            .gui
+            .as_mut()
+            .map(|gui| std::mem::replace(&mut gui.settings_mut().pause, Duration::ZERO));
+        let result = self.call(name, args, check);
+        if let (Some(saved), Some(gui)) = (saved, self.gui.as_mut()) {
+            gui.settings_mut().pause = saved;
+        }
+        result
+    }
+
+    /// `decision_wait`: sends no input and never activates the window. Uses the caller's last
+    /// capture as baseline when `capture_id` is given, otherwise a fresh passive frame.
+    fn passive_wait(
+        &mut self,
+        request: PassiveWait,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let policy = request.policy()?;
+        let start_timeout = request.start_timeout()?;
+        let started = Instant::now();
+        let (display, baseline) = if let Some(cid) = request.capture_id.as_deref() {
+            {
+                let proof = self.capture.as_ref().ok_or(Error::InvalidArgument(
+                    "capture/observe the selected window first",
+                ))?;
+                if proof.target != request.target || proof.id != cid {
+                    return Err(Error::InvalidArgument("observation target/id mismatch"));
+                }
+                if let Some(expected_display) = request.display.as_deref()
+                    && proof.display.as_deref() != Some(expected_display)
+                {
+                    return Err(Error::InvalidArgument("observation display mismatch"));
+                }
+                proof.fresh()?;
+                validate_watch_region_for_proof(proof, &policy)?;
+            }
+            let proof = self.capture.take().ok_or(Error::InvalidArgument(
+                "capture/observe the selected window first",
+            ))?;
+            (
+                proof.display,
+                Some(Frame {
+                    bounds: proof.bounds,
+                    region: proof.region,
+                    pixels: proof.frame,
+                    taken: proof.taken,
+                }),
+            )
+        } else {
+            self.capture = None;
+            (request.display.clone(), None)
+        };
+        let baseline_source = if baseline.is_some() {
+            "capture_id"
+        } else {
+            "fresh_frame"
+        };
+        let mut machine = match baseline {
+            Some(frame) => FrameWaitMachine::with_baseline(policy, started, frame),
+            None => FrameWaitMachine::new(policy, started),
+        };
+        machine.start_timeout = start_timeout;
+        let (frame, settled, changed, samples) =
+            match self.run_wait_machine(&mut machine, &request.target, display.as_deref(), check) {
+                Ok(done) => done,
+                Err(error) => {
+                    self.capture = None;
+                    return Err(error);
+                }
+            };
+        let next_generation = self
+            .capture_generation
+            .checked_add(1)
+            .ok_or(Error::InvalidArgument("restart capture session"))?;
+        let id = format!("c{next_generation}");
+        let outcome = match (machine.not_started, settled, changed) {
+            (true, _, _) => "not_started",
+            (false, true, true) => "changed",
+            (false, true, false) => "settled",
+            (false, false, _) => "timeout",
+        };
+        let metadata = json!({
+            "target": request.target,
+            "display": display,
+            "region": rect(frame.region),
+            "capture_id": id,
+            "pointer_coordinates": "image-relative pixels; origin at captured image top-left",
+            "expires_in_seconds": 60,
+            "single_use": true,
+            "input_attempted": false,
+            "input_sent": false,
+            "mode": policy.mode,
+            "start_timeout_ms": start_timeout.map(|d| d.as_millis()),
+            "baseline": baseline_source,
+            "outcome": outcome,
+            "changed": changed,
+            "settled": settled,
+            "task_success": "not_evaluated",
+            "samples": samples,
+            "elapsed_ms": started.elapsed().as_millis(),
+            "image_omitted": !request.return_image,
+            "note": "Passive wait: no input was sent. Visual stability is not semantic completion; inspect this capture before acting.",
+        });
+        let output = if request.return_image {
+            png(&frame.pixels, metadata)?
+        } else {
+            text(metadata)
+        };
+        self.capture_generation = next_generation;
+        self.capture = Some(CaptureProof {
+            id,
+            target: request.target,
+            display,
+            bounds: frame.bounds,
+            region: frame.region,
+            frame: frame.pixels,
+            taken: Instant::now(),
+        });
+        Ok(output)
+    }
 }
 
-fn crop_screenshot(frame: &Screenshot, region: WatchRegion) -> Result<Screenshot> {
-    let (left, top, width, height) = region.validate_for_frame(frame.width, frame.height)?;
-    let frame_row_bytes = (frame.width as usize)
-        .checked_mul(3)
-        .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
-    let expected_len = frame_row_bytes
-        .checked_mul(frame.height as usize)
-        .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
-    if frame.pixels.len() != expected_len {
-        return Err(Error::InvalidArgument(
-            "pixel buffer length does not match width*height*3",
-        ));
-    }
-    let crop_row_bytes = width * 3;
-    let mut pixels = Vec::with_capacity(crop_row_bytes * height);
-    let col_start = left * 3;
-    let col_end = col_start + crop_row_bytes;
-    for row in top..(top + height) {
-        let row_start = row * frame_row_bytes;
-        pixels.extend_from_slice(&frame.pixels[row_start + col_start..row_start + col_end]);
-    }
-    Screenshot::new(width as u32, height as u32, pixels)
-}
-
-fn frames_match_in_region(
+/// Compares two frames for the wait loop without allocating.
+///
+/// Returns `(changed, settle_differs)`:
+/// - `changed` is exact: any differing pixel (inside `watch_region` when given).
+/// - `settle_differs` decides whether the stability timer restarts. Inside a `watch_region`
+///   it is exact; on full frames it applies the caret-drift tolerance when allowed, so a
+///   blinking caret cannot prevent settling.
+fn compare_wait_frames(
     expected: &Screenshot,
     actual: &Screenshot,
     watch_region: Option<WatchRegion>,
     allow_caret_drift: bool,
-) -> Result<bool> {
-    if let Some(region) = watch_region {
-        let exp_crop = crop_screenshot(expected, region)?;
-        let act_crop = crop_screenshot(actual, region)?;
-        Ok(frames_match_with_tolerance(
-            &exp_crop,
-            &act_crop,
-            &[],
-            allow_caret_drift,
-        ))
-    } else {
-        Ok(frames_match_with_tolerance(
-            expected,
-            actual,
-            &[],
-            allow_caret_drift,
-        ))
+) -> Result<(bool, bool)> {
+    if expected.width != actual.width
+        || expected.height != actual.height
+        || expected.pixels.len() != actual.pixels.len()
+    {
+        return Ok((true, true));
     }
+    if let Some(region) = watch_region {
+        let (left, top, width, height) =
+            region.validate_for_frame(expected.width, expected.height)?;
+        let row_bytes = (expected.width as usize)
+            .checked_mul(3)
+            .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
+        let expected_len = row_bytes
+            .checked_mul(expected.height as usize)
+            .ok_or(Error::InvalidArgument("image dimensions overflow"))?;
+        if expected.pixels.len() != expected_len {
+            return Err(Error::InvalidArgument(
+                "pixel buffer length does not match width*height*3",
+            ));
+        }
+        let col_start = left * 3;
+        let span = width * 3;
+        let differs = (top..top + height).any(|row| {
+            let start = row * row_bytes + col_start;
+            expected.pixels[start..start + span] != actual.pixels[start..start + span]
+        });
+        return Ok((differs, differs));
+    }
+    if expected.pixels == actual.pixels {
+        return Ok((false, false));
+    }
+    Ok((
+        true,
+        !frames_match_with_tolerance(expected, actual, &[], allow_caret_drift),
+    ))
 }
 
 enum WaitStep {
@@ -1685,6 +1940,10 @@ struct FrameWaitMachine {
     interval: u64,
     samples: u64,
     saw_change: bool,
+    /// change_then_settle only (decision_wait): deadline for the first change.
+    start_timeout: Option<Duration>,
+    /// Set when the machine finished because no change appeared before `start_timeout`.
+    not_started: bool,
 }
 
 impl FrameWaitMachine {
@@ -1699,6 +1958,23 @@ impl FrameWaitMachine {
             interval: policy.poll_ms,
             samples: 0,
             saw_change: false,
+            start_timeout: None,
+            not_started: false,
+        }
+    }
+
+    /// The deadline that applies while still waiting for the first change.
+    fn change_deadline(&self) -> Duration {
+        self.start_timeout
+            .map_or(self.timeout, |start| start.min(self.timeout))
+    }
+
+    /// Starts with a known baseline (e.g. the caller's last capture) so the first live sample
+    /// can already register a change that happened before the wait began.
+    fn with_baseline(policy: WaitPolicy, start: Instant, baseline: Frame) -> Self {
+        Self {
+            baseline: Some(baseline),
+            ..Self::new(policy, start)
         }
     }
 
@@ -1707,18 +1983,17 @@ impl FrameWaitMachine {
         if let Some(region) = self.policy.watch_region {
             region.validate_for_frame(frame.pixels.width, frame.pixels.height)?;
         }
-        let differs = match self.baseline.as_ref() {
-            None => true,
-            Some(anchor) => {
-                anchor.bounds != frame.bounds
-                    || anchor.region != frame.region
-                    || !frames_match_in_region(
-                        &anchor.pixels,
-                        &frame.pixels,
-                        self.policy.watch_region,
-                        self.policy.allow_caret_drift,
-                    )?
+        let (exact_change, differs) = match self.baseline.as_ref() {
+            None => (true, true),
+            Some(anchor) if anchor.bounds != frame.bounds || anchor.region != frame.region => {
+                (true, true)
             }
+            Some(anchor) => compare_wait_frames(
+                &anchor.pixels,
+                &frame.pixels,
+                self.policy.watch_region,
+                self.policy.allow_caret_drift,
+            )?,
         };
 
         let is_initial = self.baseline.is_none();
@@ -1738,7 +2013,9 @@ impl FrameWaitMachine {
             }
             self.baseline = Some(frame);
         } else if waiting_for_initial_change {
-            if differs {
+            // Any exact pixel change ends the change phase; a small real change (e.g. a
+            // 100 px progress tick on a 1080p frame) must not be swallowed by caret tolerance.
+            if exact_change {
                 self.saw_change = true;
                 self.unchanged_since = frame.taken;
                 self.interval = self.policy.poll_ms;
@@ -1751,7 +2028,9 @@ impl FrameWaitMachine {
                     });
                 }
                 self.baseline = Some(frame);
-            } else if now.saturating_duration_since(self.start) >= self.timeout {
+            } else if now.saturating_duration_since(self.start) >= self.change_deadline() {
+                // With a start deadline configured, "never changed" is reported as not_started.
+                self.not_started = self.start_timeout.is_some();
                 return Ok(WaitStep::Done {
                     frame,
                     settled: false,
@@ -1773,6 +2052,8 @@ impl FrameWaitMachine {
             }
             self.baseline = Some(frame);
         } else {
+            // Within caret tolerance: stability continues, but `changed` stays exact.
+            self.saw_change |= exact_change;
             if now.saturating_duration_since(self.unchanged_since) >= self.stable {
                 return Ok(WaitStep::Done {
                     frame,
@@ -1795,7 +2076,10 @@ impl FrameWaitMachine {
             .timeout
             .saturating_sub(now.saturating_duration_since(self.start));
         let sleep_for = if self.policy.mode == WaitMode::ChangeThenSettle && !self.saw_change {
-            Duration::from_millis(self.interval).min(remaining_timeout)
+            let remaining_start = self
+                .change_deadline()
+                .saturating_sub(now.saturating_duration_since(self.start));
+            Duration::from_millis(self.interval).min(remaining_start)
         } else {
             let remaining_stable = self
                 .stable
@@ -1804,7 +2088,7 @@ impl FrameWaitMachine {
                 .min(remaining_stable)
                 .min(remaining_timeout)
         };
-        self.interval = (self.interval * 2).min(100);
+        self.interval = (self.interval * 2).min(self.policy.poll_ms.max(100));
         Ok(WaitStep::Continue { sleep_for })
     }
 }
@@ -2781,14 +3065,36 @@ mod tests {
             width: 30,
             height: 30,
         };
-        assert!(frames_match_in_region(&base, &outside_diff, Some(roi), false).unwrap());
-        assert!(!frames_match_in_region(&base, &inside_diff, Some(roi), false).unwrap());
-
-        let cropped = crop_screenshot(&inside_diff, roi).unwrap();
-        assert_eq!(cropped.width, 30);
-        assert_eq!(cropped.height, 30);
-        let center_idx = ((5 * 30 + 5) * 3) as usize;
-        assert_eq!(&cropped.pixels[center_idx..center_idx + 3], &[10, 250, 10]);
+        assert_eq!(
+            compare_wait_frames(&base, &outside_diff, Some(roi), true).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            compare_wait_frames(&base, &inside_diff, Some(roi), true).unwrap(),
+            (true, true)
+        );
+        // A change touching only the region's last column/row is still detected.
+        let mut edge_diff = base.clone();
+        paint_rect(&mut edge_diff, 59, 49, 1, 1, autogui::Rgb::new(1, 1, 1));
+        assert_eq!(
+            compare_wait_frames(&base, &edge_diff, Some(roi), true).unwrap(),
+            (true, true)
+        );
+        // Full-frame compare: exact change vs caret-tolerant settle decision.
+        let mut tiny = base.clone();
+        paint_rect(&mut tiny, 0, 0, 2, 16, autogui::Rgb::new(250, 250, 250));
+        assert_eq!(
+            compare_wait_frames(&base, &tiny, None, true).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            compare_wait_frames(&base, &tiny, None, false).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            compare_wait_frames(&base, &base.clone(), None, true).unwrap(),
+            (false, false)
+        );
 
         let out_of_bounds = WatchRegion {
             left: 60,
@@ -2796,9 +3102,9 @@ mod tests {
             width: 21,
             height: 20,
         };
-        assert!(crop_screenshot(&base, out_of_bounds).is_err());
+        assert!(compare_wait_frames(&base, &base, Some(out_of_bounds), false).is_err());
         assert!(
-            frames_match_in_region(
+            compare_wait_frames(
                 &base,
                 &outside_diff,
                 Some(WatchRegion {
@@ -2811,6 +3117,484 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn small_watch_region_fully_flipped_registers_change_and_settles() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let base = Screenshot::solid(200, 100, autogui::Rgb::new(10, 10, 10));
+        let mut flipped = base.clone();
+        paint_rect(&mut flipped, 40, 40, 8, 8, autogui::Rgb::new(245, 245, 245));
+        let policy = WaitPolicy {
+            timeout_ms: 1000,
+            stable_ms: 100,
+            poll_ms: 25,
+            watch_region: Some(WatchRegion {
+                left: 40,
+                top: 40,
+                width: 8,
+                height: 8,
+            }),
+            mode: WaitMode::ChangeThenSettle,
+            ..WaitPolicy::default()
+        }
+        .validate()
+        .unwrap();
+        // allow_caret_drift stays at its default (true); the 64 px budget must not apply.
+        assert!(policy.allow_caret_drift);
+        let mut machine = FrameWaitMachine::new(policy, t0);
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(base.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(flipped.clone(), at(50)), at(50))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(flipped, at(150)), at(150))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(settled, "8x8 region change must settle, not time out");
+                assert!(changed);
+            }
+            WaitStep::Continue { .. } => panic!("expected settle after 8x8 region change"),
+        }
+    }
+
+    #[test]
+    fn hundred_pixel_change_on_full_hd_frame_reports_changed() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let base = Screenshot::solid(1920, 1080, autogui::Rgb::new(30, 30, 30));
+        let mut ticked = base.clone();
+        paint_rect(&mut ticked, 900, 500, 10, 10, autogui::Rgb::new(0, 200, 0));
+        // 100 px is far below the 2073 px full-frame caret budget.
+        assert!(frames_match_with_tolerance(&base, &ticked, &[], true));
+
+        // Settle mode: tolerance keeps the stability timer running, `changed` is exact.
+        let settle = WaitPolicy {
+            timeout_ms: 1000,
+            stable_ms: 100,
+            poll_ms: 25,
+            mode: WaitMode::Settle,
+            ..WaitPolicy::default()
+        };
+        let mut machine = FrameWaitMachine::new(settle, t0);
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(base.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(ticked.clone(), at(50)), at(50))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(ticked.clone(), at(100)), at(100))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(settled);
+                assert!(changed, "100 px change must report changed:true");
+            }
+            WaitStep::Continue { .. } => panic!("expected settle"),
+        }
+
+        // change_then_settle: the small change ends the change phase instead of timing out.
+        let cts = WaitPolicy {
+            mode: WaitMode::ChangeThenSettle,
+            ..settle
+        };
+        let mut machine = FrameWaitMachine::new(cts, t0);
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(base.clone(), at(0)), at(0))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(ticked.clone(), at(50)), at(50))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(ticked, at(150)), at(150))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(settled);
+                assert!(changed);
+            }
+            WaitStep::Continue { .. } => panic!("expected settle"),
+        }
+    }
+
+    #[test]
+    fn passive_wait_uses_capture_baseline_and_long_poll_backoff() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let base = Screenshot::solid(64, 48, autogui::Rgb::new(10, 10, 10));
+        let mut done = base.clone();
+        paint_rect(&mut done, 0, 0, 64, 20, autogui::Rgb::new(200, 0, 0));
+        let request: PassiveWait = decode(json!({"target":"w1"})).unwrap();
+        assert_eq!(request.mode, WaitMode::ChangeThenSettle);
+        assert_eq!(
+            (request.timeout_ms, request.stable_ms, request.poll_ms),
+            (20_000, 500, 100)
+        );
+        assert!(request.return_image);
+        let policy = request.policy().unwrap();
+        assert!(policy.allow_caret_drift);
+
+        // Baseline from the caller's capture: a change made before the wait started is seen
+        // on the very first live sample.
+        let mut machine =
+            FrameWaitMachine::with_baseline(policy, t0, synthetic_frame(base.clone(), t0));
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(done.clone(), at(10)), at(10))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(done.clone(), at(510)), at(510))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled,
+                changed,
+                samples,
+                ..
+            } => {
+                assert!(settled && changed);
+                assert_eq!(samples, 2, "the baseline capture is not a live sample");
+            }
+            WaitStep::Continue { .. } => panic!("expected settle"),
+        }
+
+        // Settle mode against an identical baseline settles after stable_ms with changed:false.
+        let settle = PassiveWait {
+            mode: WaitMode::Settle,
+            ..decode(json!({"target":"w1","stable_ms":100,"poll_ms":100})).unwrap()
+        }
+        .policy()
+        .unwrap();
+        let mut machine =
+            FrameWaitMachine::with_baseline(settle, t0, synthetic_frame(base.clone(), t0));
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(base.clone(), at(5)), at(5))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(base.clone(), at(100)), at(100))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => assert!(settled && !changed),
+            WaitStep::Continue { .. } => panic!("expected settle"),
+        }
+
+        // poll_ms above 100 is honoured instead of being clamped back to 100.
+        let slow = decode::<PassiveWait>(json!({"target":"w1","poll_ms":400}))
+            .unwrap()
+            .policy()
+            .unwrap();
+        let mut machine = FrameWaitMachine::new(slow, t0);
+        machine
+            .step(synthetic_frame(base.clone(), at(0)), at(0))
+            .unwrap();
+        match machine
+            .step(synthetic_frame(base.clone(), at(400)), at(400))
+            .unwrap()
+        {
+            WaitStep::Continue { sleep_for } => assert_eq!(sleep_for, Duration::from_millis(400)),
+            WaitStep::Done { .. } => panic!("no change yet; must keep waiting"),
+        }
+    }
+
+    #[test]
+    fn decision_wait_start_timeout_reports_not_started_or_normal_change() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let base = Screenshot::solid(64, 48, autogui::Rgb::new(10, 10, 10));
+        let mut changed_frame = base.clone();
+        paint_rect(&mut changed_frame, 0, 0, 4, 4, autogui::Rgb::new(200, 0, 0));
+
+        // Defaults: min(8000, timeout_ms) in change_then_settle; none in settle mode.
+        let req: PassiveWait = decode(json!({"target":"w1"})).unwrap();
+        assert_eq!(
+            req.start_timeout().unwrap(),
+            Some(Duration::from_millis(8000))
+        );
+        let req: PassiveWait =
+            decode(json!({"target":"w1","timeout_ms":3000,"stable_ms":100})).unwrap();
+        assert_eq!(
+            req.start_timeout().unwrap(),
+            Some(Duration::from_millis(3000))
+        );
+        let req: PassiveWait = decode(json!({"target":"w1","mode":"settle"})).unwrap();
+        assert_eq!(req.start_timeout().unwrap(), None);
+        // Rejections: settle mode, above timeout, below 50.
+        for bad in [
+            json!({"target":"w1","mode":"settle","start_timeout_ms":1000}),
+            json!({"target":"w1","timeout_ms":5000,"start_timeout_ms":5001}),
+            json!({"target":"w1","start_timeout_ms":49}),
+        ] {
+            assert!(
+                decode::<PassiveWait>(bad.clone())
+                    .unwrap()
+                    .start_timeout()
+                    .is_err()
+            );
+            let mut session = Session::default();
+            assert!(
+                session
+                    .decision_call("decision_wait", bad.clone(), &|| Ok(()))
+                    .is_err(),
+                "accepted {bad}"
+            );
+            assert!(session.gui.is_none());
+        }
+
+        let req: PassiveWait = decode(json!({"target":"w1","start_timeout_ms":300})).unwrap();
+        let policy = req.policy().unwrap();
+        let start = req.start_timeout().unwrap();
+
+        // No change: finishes at start_timeout (not the 20 s timeout) as not_started.
+        let mut machine = FrameWaitMachine::new(policy, t0);
+        machine.start_timeout = start;
+        match machine
+            .step(synthetic_frame(base.clone(), at(0)), at(0))
+            .unwrap()
+        {
+            WaitStep::Continue { sleep_for } => assert!(sleep_for <= Duration::from_millis(300)),
+            WaitStep::Done { .. } => panic!("must poll first"),
+        }
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(base.clone(), at(200)), at(200))
+                .unwrap(),
+            WaitStep::Continue { sleep_for } if sleep_for <= Duration::from_millis(100)
+        ));
+        match machine
+            .step(synthetic_frame(base.clone(), at(300)), at(300))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(!settled && !changed);
+                assert!(machine.not_started);
+            }
+            WaitStep::Continue { .. } => panic!("expected not_started at start_timeout"),
+        }
+
+        // Change before start_timeout: the normal timeout applies and it settles as changed.
+        let mut machine = FrameWaitMachine::new(policy, t0);
+        machine.start_timeout = start;
+        machine
+            .step(synthetic_frame(base.clone(), at(0)), at(0))
+            .unwrap();
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(changed_frame.clone(), at(250)), at(250))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        // Well past start_timeout but still settling: must keep waiting.
+        assert!(matches!(
+            machine
+                .step(synthetic_frame(changed_frame.clone(), at(600)), at(600))
+                .unwrap(),
+            WaitStep::Continue { .. }
+        ));
+        match machine
+            .step(synthetic_frame(changed_frame, at(750)), at(750))
+            .unwrap()
+        {
+            WaitStep::Done {
+                settled, changed, ..
+            } => {
+                assert!(settled && changed);
+                assert!(!machine.not_started);
+            }
+            WaitStep::Continue { .. } => panic!("expected settle"),
+        }
+    }
+
+    #[test]
+    fn decision_wait_validates_arguments_before_desktop_access() {
+        let mut session = Session {
+            capture: Some(proof()),
+            ..Default::default()
+        };
+        for bad in [
+            json!({"target":"w1","timeout_ms":60001}),
+            json!({"target":"w1","timeout_ms":49}),
+            json!({"target":"w1","stable_ms":5001}),
+            json!({"target":"w1","stable_ms":20}),
+            json!({"target":"w1","poll_ms":501}),
+            json!({"target":"w1","poll_ms":4}),
+            json!({"target":"w1","poll_ms":300,"stable_ms":200}),
+            json!({"target":"w1","timeout_ms":500,"stable_ms":500}),
+            json!({"target":"w1","mode":"later"}),
+            json!({"target":"w1","extra":true}),
+            json!({"target":"w1","return_image":"no"}),
+            json!({"target":"w1","watch_region":{"left":0,"top":0,"width":0,"height":5}}),
+            // capture_id-bound checks: wrong id, wrong target, wrong display, region past frame.
+            json!({"target":"w1","capture_id":"c0"}),
+            json!({"target":"w2","capture_id":"c1"}),
+            json!({"target":"w1","capture_id":"c1","display":"d9"}),
+            json!({"target":"w1","capture_id":"c1","watch_region":{"left":95,"top":0,"width":10,"height":5}}),
+        ] {
+            assert!(
+                session
+                    .decision_call("decision_wait", bad.clone(), &|| Ok(()))
+                    .is_err(),
+                "accepted {bad}"
+            );
+        }
+        // Invalid requests preserve the capture, never open the OS backend, never send input.
+        assert!(session.capture.is_some());
+        assert!(session.gui.is_none());
+        assert_eq!(session.decisions.action_attempts, 0);
+
+        // A matching capture_id is consumed as the baseline; the stale target then fails
+        // passively (no backend, no input), invalidating the capture fail-closed.
+        session.decisions.pending = Some(Pending {
+            id: "d1".into(),
+            target: "w1".into(),
+            capture_id: "c1".into(),
+            candidate: GuiCandidate {
+                id: "click".into(),
+                description: "test".into(),
+                action: GuiAction::Click { x: 1, y: 1 },
+            },
+        });
+        let err = session
+            .decision_call(
+                "decision_wait",
+                json!({"target":"w1","capture_id":"c1","timeout_ms":100,"stable_ms":25,"poll_ms":5}),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("target"), "{err}");
+        assert!(session.capture.is_none());
+        assert!(session.decisions.pending.is_none());
+        assert!(session.gui.is_none());
+        assert_eq!(session.decisions.action_attempts, 0);
+
+        // Cancellation is honoured before any desktop access.
+        let mut session = Session::default();
+        assert!(
+            session
+                .decision_call("decision_wait", json!({"target":"w1"}), &|| Err(
+                    Error::InvalidArgument("cancelled")
+                ))
+                .is_err()
+        );
+        assert!(session.gui.is_none());
+
+        let defs: Vec<Value> = serde_json::from_str(include_str!("decision_tools.json")).unwrap();
+        let wait = defs.iter().find(|d| d["name"] == "decision_wait").unwrap();
+        let props = &wait["inputSchema"]["properties"];
+        assert_eq!(props["timeout_ms"]["maximum"], 60000);
+        assert_eq!(props["timeout_ms"]["default"], 20000);
+        assert_eq!(props["stable_ms"]["maximum"], 5000);
+        assert_eq!(props["stable_ms"]["default"], 500);
+        assert_eq!(props["poll_ms"]["maximum"], 500);
+        assert_eq!(props["poll_ms"]["default"], 100);
+        assert_eq!(props["mode"]["default"], "change_then_settle");
+        assert_eq!(props["return_image"]["default"], true);
+        assert_eq!(props["start_timeout_ms"]["minimum"], 50);
+        assert_eq!(props["start_timeout_ms"]["maximum"], 60000);
+        assert_eq!(wait["annotations"]["readOnlyHint"], true);
+        assert!(NAMES.contains(&"decision_wait"));
+        assert!(crate::mcp::NAMES.contains(&"decision_wait"));
+    }
+
+    #[test]
+    fn out_of_bounds_watch_region_is_rejected_before_any_input() {
+        let bad_wait = json!({"watch_region":{"left":90,"top":0,"width":20,"height":10}});
+        let pending = || Pending {
+            id: "d1".into(),
+            target: "w1".into(),
+            capture_id: "c1".into(),
+            candidate: GuiCandidate {
+                id: "click".into(),
+                description: "test".into(),
+                action: GuiAction::Click { x: 1, y: 1 },
+            },
+        };
+
+        // decision_act
+        let mut session = Session {
+            capture: Some(proof()),
+            ..Default::default()
+        };
+        session.decisions.pending = Some(pending());
+        let err = session
+            .decision_call(
+                "decision_act",
+                json!({"decision_id":"d1","wait":bad_wait.clone()}),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("watch_region"), "{err}");
+        assert_eq!(session.decisions.action_attempts, 0);
+        assert!(session.gui.is_none());
+        assert!(session.capture.is_some());
+
+        // decision_step: rejected before evaluation or input.
+        let err = session
+            .decision_call(
+                "decision_step",
+                json!({"request":{"target":"w1","capture_id":"c1","goal":"g","candidates":[
+                    {"id":"click","description":"d","action":{"type":"click","x":1,"y":1}}]},
+                    "wait":bad_wait.clone()}),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("watch_region"), "{err}");
+        assert_eq!(session.decisions.action_attempts, 0);
+        assert_eq!(session.decisions.evaluations, 0);
+        assert!(session.gui.is_none());
+        assert!(session.capture.is_some());
+
+        // decision_select with capture_id.
+        let err = session
+            .decision_call(
+                "decision_select",
+                json!({"target":"w1","capture_id":"c1","goal":"g","candidates":[
+                    {"id":"a","description":"d","action":{"type":"click","x":1,"y":1}}],
+                    "wait":bad_wait}),
+                &|| Ok(()),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("watch_region"), "{err}");
+        assert_eq!(session.decisions.action_attempts, 0);
+        assert!(session.gui.is_none());
+        assert!(session.capture.is_some());
     }
 
     #[test]

@@ -8,7 +8,7 @@ readme = "README.md"
 repository = "https://github.com/stevenke1981/rsgui-decision"
 
 [workspace]
-members = ["runtime", "launcher", "decision"]
+members = ["runtime", "launcher", "decision", "agent"]
 resolver = "3"
 
 [features]
@@ -36,10 +36,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Wi
 windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_System_Console", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_UI_Controls"] }
 
 [[example]]
-name = "app_control"
-test = true
-
-[[example]]
 name = "cheat_sheet"
 
 [[example]]
@@ -57,4 +53,22 @@ panic = "unwind"
 opt-level = 3
 
 [profile.release.package.rustfft]
+opt-level = 3
+
+# Hot per-frame PNG encode + base64 paths (measured by agent/src/perf_tests.rs). rsgui-agent and
+# image are deliberately left at "s": the generic imageops resize is monomorphised into
+# rsgui-agent and measured ~40% slower at opt-level 3, and image's own code showed no change.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.base64]
 opt-level = 3

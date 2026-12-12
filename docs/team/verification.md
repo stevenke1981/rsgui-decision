@@ -7,22 +7,22 @@ offline CI passes, live web E2E validation, and pending native fixture pointer w
 
 | Scope | Observed result |
 | --- | --- |
-| Rust workspace, all features | 170 tests passed (`autogui` 39, `hotkey_order` 1, `app_control` 47, `autogui_control` 5, `rsgui_decision` 5, `autogui_runtime` 48, `rsgui_decision_core` 25); 4 live desktop tests ignored by default |
-| `autogui --no-default-features` | 49 tests passed (`autogui` 32, `hotkey_order` 1, `app_control` 16) |
+| Rust workspace, all features | 117 tests passed (`autogui` 39, `hotkey_order` 1, `autogui_control` 2, `rsgui_decision` 2, `autogui_runtime` 1, `rsgui_agent` 47, `rsgui_decision_core` 25; single-compilation after extracting `rsgui-agent` from `examples/support/`); 4 live desktop tests ignored by default |
+| `autogui --no-default-features` | 33 tests passed (`autogui` 32, `hotkey_order` 1); `rsgui-agent --no-default-features`: 3 `mcp::tests` passed |
 | Decision core | 25 offline tests passed, included in the workspace total |
 | Format and Clippy | Passed, warnings treated as errors |
 | Windows release build | Passed |
 | MCP | 20 tools (14 native + 6 `decision_*` including `decision_select`); initialization, protocol errors, lazy DLL and missing-DLL checks passed |
-| Phase 0+1 v2.0 features | Merged `feat/p0-focus` (`activate_settle_ms`, `ensure_foreground`, `<= 1 px` strict pointer realignment), `feat/p1-som` (`RSGUI_DECISION_SOM` SoM visual markers + `[Marker #N]`), and `feat/p1-wait` (`timeout_ms <= 15000`, `watch_region`, `mode: settle \| change_then_settle`, `clear_first`); unit + MCP protocol checks passed (no new live desktop runs yet) |
-| Local replacement | Staging, checksums, old-process preservation, rollback, tamper refusal and restore passed in temporary directories |
+| Phase 0+1+2 v2.0 features | Merged `feat/p0-focus`, `feat/p1-som`, `feat/p1-wait`, plus Phase 2 workspace extraction (`agent/` `rsgui-agent` crate removing `#[path]` duplication); unit, MCP protocol, package, installer, and local replacement checks passed |
+| Local replacement | Staging, checksums, old-process preservation, rollback, tamper refusal and restore passed in temporary directories; also installed Phase 2 release package to local production `%LOCALAPPDATA%\Programs\AutoGui` and `%USERPROFILE%\.local\bin` via `install-local.ps1 -AllowInUseRename` |
 | Lazy old runtime | An old MCP with no DLL loaded before upgrade successfully loaded the new ABI-compatible runtime afterwards |
 | Windows runner compatibility | UTF-8 BOM stdin and short TEMP aliases reproduced and fixed; combined local regression passed |
 | Independent review | GPT-6.1 Terra xhigh reviewed production changes and focused follow-ups; no concrete blocker found |
 | Live web E2E (`flow.google.com`) | Passed two image generation runs via `decision_select` (`fast_path_single` + 4 `follow_up` actions: `ctrl+a`, `backspace`, `type_text`, `click` submit) with `x1` output confirmed after foreground activation |
-| Real desktop workflow (fixture) | In progress; live click stopped before button input because the cursor moved after reaching its target (tracked in optimization plan Phase 0) |
+| Real desktop workflow (fixture) | Blocked during this run (`2026-11-17`): `session status` reported `ready: false`, `cursor-unavailable` (`GetCursorPos requires an active, unlocked interactive desktop`), so `integrated_decision_native_fixture` stopped before desktop pointer diagnostics |
 | Performance | Not measured to completion; no claimed speed multiplier |
 | Real Gemini API | NOT_RUN in offline CI; no live provider charge claimed for CI |
-| Local production installation | Installed locally and exercised via `flow.google.com` live web runs |
+| Local production installation | Upgraded to Phase 2 release build via `install-local.ps1 -AllowInUseRename` (manifest `20261117_001212_b7096a9e3fc44d758659800e4fc74489`) |
 
 The green [Windows CI run](https://github.com/stevenke1981/rsgui-decision/actions/runs/43732823445)
 tested commit `15a2f1ed7e5b1ab9f344148682902e7a3a8036bf`. Later pointer diagnostics

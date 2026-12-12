@@ -767,30 +767,45 @@ fn send_remote(
 ) -> Result<(), Error> {
     let body_bytes = request_body_bytes(input, png_base64, &provider.key, provider.resolution)?;
     check().map_err(|_| Error::Cancelled)?;
-    let client = provider.client()?;
+    let client = provider.client()?.clone();
     decision.calls = 1;
-    let request_started = Instant::now();
-    let response = client.post(&provider.endpoint).body(body_bytes).send();
-    let response = match response {
-        Err(error) => Err(if error.is_timeout() {
-            Error::Timeout
-        } else {
-            Error::Transport
-        }),
-        Ok(response) if !response.status().is_success() => {
-            let status = response.status().as_u16();
+    let endpoint = provider.endpoint.clone();
+    let timeout = provider.timeout;
+    // The blocking request runs on a detached worker so MCP cancellation is observed within
+    // CANCEL_POLL instead of after the full provider deadline. An abandoned worker ends on its
+    // own when the client's bounded timeout fires; its result is discarded.
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("rsgui-decision-http".to_owned())
+        .spawn(move || {
+            let _ = send.send(perform_request(&client, &endpoint, body_bytes, timeout));
+        })
+        .map_err(|_| Error::Transport)?;
+    let outcome = loop {
+        match receive.recv_timeout(CANCEL_POLL) {
+            Ok(outcome) => break outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Cancellation never records a timeout cooldown.
+                check().map_err(|_| Error::Cancelled)?;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break RemoteOutcome::Failed(Error::Transport);
+            }
+        }
+    };
+    let response = match outcome {
+        RemoteOutcome::Failed(error) => Err(error),
+        RemoteOutcome::Status {
+            status,
+            retry_after,
+        } => {
             if matches!(status, 401 | 403) {
                 provider.cooldown = Some((
                     Instant::now() + AUTH_COOLDOWN,
                     CooldownReason::Authentication,
                 ));
             } else if status == 429 {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(retry_after_duration)
-                    .unwrap_or(RATE_LIMIT_DEFAULT_COOLDOWN);
+                let retry_after = retry_after.unwrap_or(RATE_LIMIT_DEFAULT_COOLDOWN);
                 provider.cooldown =
                     Some((Instant::now() + retry_after, CooldownReason::RateLimited));
             }
@@ -800,33 +815,7 @@ fn send_remote(
                 _ => Error::Http(status),
             })
         }
-        Ok(response) => {
-            if response
-                .content_length()
-                .is_some_and(|len| len > MAX_RESPONSE)
-            {
-                Err(Error::Malformed("response is too large"))
-            } else {
-                let initial_cap = response.content_length().unwrap_or(512).min(4096) as usize;
-                let mut bytes = Vec::with_capacity(initial_cap);
-                let read = response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes);
-                match read {
-                    Err(error) => Err(
-                        if error.kind() == std::io::ErrorKind::TimedOut
-                            || request_started.elapsed() >= provider.timeout
-                        {
-                            Error::Timeout
-                        } else {
-                            Error::Transport
-                        },
-                    ),
-                    Ok(_) if bytes.len() as u64 > MAX_RESPONSE => {
-                        Err(Error::Malformed("response is too large"))
-                    }
-                    Ok(_) => interpret(&bytes, input, decision),
-                }
-            }
-        }
+        RemoteOutcome::Body(bytes) => interpret(&bytes, input, decision),
     };
     if response == Err(Error::Timeout) {
         provider.cooldown = Some((Instant::now() + TIMEOUT_COOLDOWN, CooldownReason::Timeout));
@@ -834,6 +823,76 @@ fn send_remote(
     // Cancellation always wins over both provider output and Auto's fallback.
     check().map_err(|_| Error::Cancelled)?;
     response
+}
+
+/// Poll interval for MCP cancellation while a provider request is in flight.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Transport result produced on the request worker; cooldown policy stays on the caller.
+enum RemoteOutcome {
+    Failed(Error),
+    Status {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    Body(Vec<u8>),
+}
+
+fn perform_request(
+    client: &Client,
+    endpoint: &str,
+    body_bytes: Vec<u8>,
+    timeout: Duration,
+) -> RemoteOutcome {
+    let request_started = Instant::now();
+    let response = match client.post(endpoint).body(body_bytes).send() {
+        Err(error) => {
+            return RemoteOutcome::Failed(if error.is_timeout() {
+                Error::Timeout
+            } else {
+                Error::Transport
+            });
+        }
+        Ok(response) => response,
+    };
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let retry_after = (status == 429)
+            .then(|| {
+                response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(retry_after_duration)
+            })
+            .flatten();
+        return RemoteOutcome::Status {
+            status,
+            retry_after,
+        };
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE)
+    {
+        return RemoteOutcome::Failed(Error::Malformed("response is too large"));
+    }
+    let initial_cap = response.content_length().unwrap_or(512).min(4096) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    match response.take(MAX_RESPONSE + 1).read_to_end(&mut bytes) {
+        Err(error) => RemoteOutcome::Failed(
+            if error.kind() == std::io::ErrorKind::TimedOut || request_started.elapsed() >= timeout
+            {
+                Error::Timeout
+            } else {
+                Error::Transport
+            },
+        ),
+        Ok(_) if bytes.len() as u64 > MAX_RESPONSE => {
+            RemoteOutcome::Failed(Error::Malformed("response is too large"))
+        }
+        Ok(_) => RemoteOutcome::Body(bytes),
+    }
 }
 
 fn validate_input(input: &DecisionInput, image: Option<&str>) -> Result<(), Error> {
@@ -1004,8 +1063,8 @@ fn request_body_bytes(
     key: &str,
     resolution: ImageResolution,
 ) -> Result<Vec<u8>, Error> {
-    check_immutable_credentials(input, image, key)?;
-
+    // Credential screening of ids and the base64 image happens once in `Engine::evaluate`
+    // before any provider path; this function is only reachable through that guarded path.
     let mut criteria_entries = Vec::with_capacity(input.candidates.len() + 4);
     let mut candidate_ids = Vec::with_capacity(input.candidates.len());
     for candidate in &input.candidates {

@@ -1,0 +1,28 @@
+[package]
+name = "rsgui-agent"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared MCP protocol, bounded GUI decision runtime, and CLI support for rsgui-decision"
+
+[features]
+default = ["runtime", "agent", "os", "opencv"]
+runtime = ["dep:autogui", "dep:image", "dep:base64", "dep:serde", "dep:rsgui-decision-core"]
+agent = ["autogui?/agent"]
+os = ["autogui?/os"]
+opencv = ["autogui?/opencv"]
+
+[dependencies]
+serde_json = "1"
+autogui = { path = "..", default-features = false, optional = true }
+image = { version = "0.25.10", default-features = true, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+base64 = { version = "0.22", optional = true }
+rsgui-decision-core = { path = "../decision", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_System_Console", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
+
+[[example]]
+name = "app_control"
+required-features = ["runtime"]

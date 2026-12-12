@@ -995,5 +995,100 @@
       "idempotentHint": true,
       "openWorldHint": false
     }
+  },
+  {
+    "name": "decision_wait",
+    "description": "Passively wait for a long-running job (generation, upload, page load) in an already-foreground window: sends NO input and never activates the window. Polls pixels until they change and then settle (mode=change_then_settle, default) or simply settle (mode=settle), or until timeout_ms. Pass the capture_id you last saw to use that frame as the baseline so a change that already happened counts; otherwise a fresh baseline is captured. Use watch_region to watch only the job's result area. Honors MCP cancellation each poll. If nothing changes within start_timeout_ms (default 8000) it returns outcome=not_started early, e.g. when a submit never happened. Returns outcome changed|settled|timeout|not_started, changed, settled, elapsed_ms, samples and a fresh single-use capture_id (+ PNG unless return_image=false). Replaces fixed host sleeps followed by decision_observe. Invalidates prior decisions. Pixel stability is not task success.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        },
+        "display": {
+          "type": "string"
+        },
+        "capture_id": {
+          "type": "string",
+          "description": "Latest unused capture_id for this target; its frame becomes the baseline and is consumed."
+        },
+        "watch_region": {
+          "type": "object",
+          "description": "Image-relative rectangle of the target capture to watch. Inside it, change and stability are exact pixel comparisons (no caret tolerance).",
+          "properties": {
+            "left": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "top": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "width": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "change_then_settle",
+            "settle"
+          ],
+          "default": "change_then_settle"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 60000,
+          "default": 20000
+        },
+        "stable_ms": {
+          "type": "integer",
+          "minimum": 25,
+          "maximum": 5000,
+          "default": 500,
+          "description": "Must be >= poll_ms and < timeout_ms."
+        },
+        "poll_ms": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 500,
+          "default": 100
+        },
+        "start_timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 60000,
+          "description": "change_then_settle only (rejected with mode=settle); must be <= timeout_ms; default min(8000, timeout_ms). If no change is seen within it, returns outcome=not_started immediately; once a change is seen, timeout_ms applies."
+        },
+        "return_image": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
   }
 ]

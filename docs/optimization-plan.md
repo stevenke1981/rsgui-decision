@@ -69,3 +69,14 @@ flowchart LR
    - 將 `examples/support/` 內的 `mcp.rs`、`mcp_tools.rs`、`mcp_decision.rs`、`mcp_input.rs`、`session.rs`、`window_command.rs`、`display_command.rs`、`screensaver*.rs` 整理至正式內部共用模組或獨立 Workspace crate，消除 `runtime` 與 `app_control` 間的 `#[path = ...]` 重複編譯。
 2. **規格與測試同步驗收**
    - 依 [SPEC.md](../SPEC.md) v2.0 第 6 節驗證矩陣，補齊 `ensure_foreground`、`activate_settle_ms`、`watch_region`、`clear_first` 與 SoM 標註之離線單元測試、MCP Schema 測試與實機 `live_app_control` / `flow.google.com` 端到端驗收記錄。
+
+### Phase 3：Agent 端到端加速（減少 MCP 往返，優先級 P1）
+
+**背景**：agy（Gemini 4 Hydrogen low）每次 MCP 呼叫需 5–30 s 模型回合，往返次數才是主要成本。舊版基準（Flow 生成 1 張圖）：**228.7 s、14 次 MCP 呼叫、2 次 15 s `schedule`**。浪費來源：`session_status`／`decision_status` 預檢、`windows_list {title:"Google Flow"}` 因 Chrome 標題只顯示作用中分頁而回傳 `[]`、重用過期 `capture_id`（`observed pixels/display changed`）、未帶 `activate:true`（`lost foreground focus`）、提示詞輸入至錯誤分頁（Gemini），以及 `schedule` + `decision_observe` 輪詢。
+
+1. **伺服器（並行實作）**：
+   - 新增第 21 個工具 `decision_wait`：不送輸入、不喚起視窗，伺服器端阻塞至（`watch_region` 內）畫面變化後穩定或逾時（`timeout_ms` 50..=60000 預設 20000、`stable_ms` 25..=5000 預設 500、`poll_ms` 5..=500 預設 100、`mode` 預設 `change_then_settle`），支援取消，回傳 `outcome`、`changed`、`elapsed_ms`、新 `capture_id` 與 PNG。
+   - 等待結果 `changed` 改為精確計算（小範圍 `watch_region` 變化可偵測）；`watch_region` 於送出輸入前驗證；決策路徑輸入移除隱藏的每批 25 ms 暫停。
+2. **Skill 指引**：`skills/autogui-control/SKILL.md` 首節「Fast loop (default)」、`references/decision-mcp.md` 新增 Fast Path、`decision_wait` 參考與錯誤→修正表；已安裝之 `flow-image-generator` 改為 3–4 次呼叫食譜（`windows_list {title:"Chrome"}` → 單次 `decision_select`〔`activate:true`、`type_text clear_first`＋點擊送出、`return_image:false`〕→ `decision_wait {timeout_ms:60000, stable_ms:1500}` →〔僅在模糊時〕檢視影像），移除 15 s `schedule`。加入模型門檻（Gemini 4 Hydrogen Medium 以上）與「輸入／送出前確認分頁標題符合任務」強制規則。
+3. **量測**：`cargo test --release -p rsgui-agent perf_ -- --ignored --nocapture`。
+   - **Phase 3 after: pending live agy run**（TODO：記錄總秒數、MCP 呼叫數與是否仍使用 `schedule`）。

@@ -7,8 +7,8 @@ Rust 桌面操作與 Gemini Decision 1 的整合專案。沿用 rsautogui 的原
 將 GUI 所需決策契約重寫為 Rust，提供一個常駐 MCP 程序：
 **觀察 → 固定候選決策 → 一次操作 → 本機適應等待 → 新截圖**。
 
-`decision_step` 與混合式 `decision_select`（支援 `activate_settle_ms` 前景喚起穩定、本機模板快速路徑、多候選 Gemini Decision 1 + Set-of-Mark `RSGUI_DECISION_SOM` 視覺標註慢速路徑、`WaitPolicy` 最高 `15000 ms`／`watch_region`／`mode: "change_then_settle"`、最多 8 個含 `type_text`〔支援 `clear_first`〕/`hotkey`/`click`/`scroll`/`click_template` 的 `follow_up` 步驟，以及選填 `return_image: false` 省略中間截圖）把觀察、選擇、操作、等待與新畫面合成單次宿主呼叫；MCP 總計提供 20 個工具：保留原有 14 個 rsautogui 工具，加上 6 個決策工具（`decision_observe`、`decision_evaluate`、`decision_act`、`decision_step`、`decision_select`、`decision_status`），並保留 `autogui-control` CLI。新工具不接受模型生成的命令或座標，
-只執行呼叫者已提供並由伺服器保存的候選。執行前核對視窗、完整畫面與單次憑證。工具 schema 見 `examples/support/mcp_tools.json` 與 `examples/support/decision_tools.json`（發行包內為 `docs/mcp-tools.json` 與 `docs/decision-tools.json`）。
+`decision_step` 與混合式 `decision_select`（支援 `activate_settle_ms` 前景喚起穩定、本機模板快速路徑、多候選 Gemini Decision 1 + Set-of-Mark `RSGUI_DECISION_SOM` 視覺標註慢速路徑、`WaitPolicy` 最高 `15000 ms`／`watch_region`／`mode: "change_then_settle"`、最多 8 個含 `type_text`〔支援 `clear_first`〕/`hotkey`/`click`/`scroll`/`click_template` 的 `follow_up` 步驟，以及選填 `return_image: false` 省略中間截圖）把觀察、選擇、操作、等待與新畫面合成單次宿主呼叫；MCP 總計提供 21 個工具：保留原有 14 個 rsautogui 工具，加上 7 個決策工具（`decision_observe`、`decision_evaluate`、`decision_act`、`decision_step`、`decision_select`、`decision_status`、`decision_wait`），並保留 `autogui-control` CLI。新工具不接受模型生成的命令或座標，
+只執行呼叫者已提供並由伺服器保存的候選。執行前核對視窗、完整畫面與單次憑證。工具 schema 見 `agent/src/mcp_tools.json` 與 `agent/src/decision_tools.json`（發行包內為 `docs/mcp-tools.json` 與 `docs/decision-tools.json`）。
 
 ```powershell
 cargo build --release --workspace --all-features --locked
@@ -18,6 +18,10 @@ cargo build --release --workspace --all-features --locked
 
 EXE 與 `autogui_runtime.dll` 必須放在同目錄。預設 `RSGUI_DECISION_MODE=auto`，
 只要存在 `GEMINI_API_KEY`（或 `GOOGLE_API_KEY`），即透過內建 `PreferGeminiDecisionHook` 優先於多候選決策呼叫 Google Gemini Decision 1（失敗時安全退回本機 `observe`），同時並偵測選配本機 `gemini-core`／`127.0.0.1:8792` 與提供 Antigravity `.agents/hooks.json` 工作區 Hook。單一候選維持本機確定性動作，設定 `RSGUI_DECISION_MODE=local` 可完全停用網路與金鑰讀取。原六種 coding-agent 決策域並未全部移植。
+
+**Phase 3（Agent 快速路徑）**：新增不送輸入的 `decision_wait`（伺服器端等待畫面／`watch_region` 變化後穩定，`timeout_ms` 最高 `60000`，回傳新 `capture_id` 與 PNG），取代宿主 `schedule` 計時與重複 `decision_observe`；等待的 `changed` 改為精確計算，`watch_region` 於送出輸入前驗證，決策路徑輸入不再有隱藏的每批 25 ms 暫停。Skill 改以「`windows_list` → 單次 `decision_select`（`activate:true`＋`follow_up`）→ `decision_wait`」為預設流程。基準：agy 生成 1 張 Flow 圖 228.7 s／14 次 MCP 呼叫；Phase 3 after: pending live agy run。效能測試：`cargo test --release -p rsgui-agent perf_ -- --ignored --nocapture`。
+
+**模型門檻**：`autogui-control` 與 `flow-image-generator` Skill 要求 Gemini 4 Hydrogen Medium 以上（或同等／更強模型）；Low effort 須在任何桌面輸入前停止並請使用者以 `/model` 切換。
 
 使用方式、成本／影像說明、驗收與升級還原見
 [整合指南](docs/decision-integration.md)；來源、版本與授權見
@@ -46,7 +50,7 @@ cargo build --release --workspace --all-features --locked
 .\scripts\package.ps1 -SkipBuild
 ```
 
-MCP 提供 20 個工具，涵蓋無人值守就緒檢查、顯示器／視窗列舉、指定顯示器截圖、移動 App、Win32 控制、找圖、點擊、捲動、文字、快捷鍵、螢幕保護程式，以及 6 個 bounded decision 工具（`decision_observe`、`decision_evaluate`、`decision_act`、`decision_step`、`decision_select`、`decision_status`）。`capture`（喚起前景）與 `decision_observe`（預設被動擷取不搶焦點，可設 `ensure_foreground: true` 先喚起並穩定視窗）回傳一次性 `capture_id`，可直接使用截圖內座標呼叫 `click_at`／`scroll` 或固定候選決策工具，省去外部裁圖；遠端決策預設以 `RSGUI_DECISION_IMAGE_RESOLUTION=medium`、`RSGUI_DECISION_MAX_IMAGE_DIM=1280` 等比例縮圖並套用 `RSGUI_DECISION_SOM`（預設開啟）於推論副本加上 `[N]` 標註，複用 HTTP Keep-Alive 連線，同時於決策流程預設容忍微小閃爍游標漂移（`allow_caret_drift`）與網頁 `:hover` 變色（`allow_hover`）。Agent 適用操作 Skill 隨包提供；詳見 [安裝、DLL 與 MCP 指南](docs/agent-installation.md) 與 [整合指南](docs/decision-integration.md)。
+MCP 提供 21 個工具，涵蓋無人值守就緒檢查、顯示器／視窗列舉、指定顯示器截圖、移動 App、Win32 控制、找圖、點擊、捲動、文字、快捷鍵、螢幕保護程式，以及 7 個 bounded decision 工具（`decision_observe`、`decision_evaluate`、`decision_act`、`decision_step`、`decision_select`、`decision_status`、`decision_wait`）。`capture`（喚起前景）與 `decision_observe`（預設被動擷取不搶焦點，可設 `ensure_foreground: true` 先喚起並穩定視窗）回傳一次性 `capture_id`，可直接使用截圖內座標呼叫 `click_at`／`scroll` 或固定候選決策工具，省去外部裁圖；遠端決策預設以 `RSGUI_DECISION_IMAGE_RESOLUTION=medium`、`RSGUI_DECISION_MAX_IMAGE_DIM=1280` 等比例縮圖並套用 `RSGUI_DECISION_SOM`（預設開啟）於推論副本加上 `[N]` 標註，複用 HTTP Keep-Alive 連線，同時於決策流程預設容忍微小閃爍游標漂移（`allow_caret_drift`）與網頁 `:hover` 變色（`allow_hover`）。Agent 適用操作 Skill 隨包提供；詳見 [安裝、DLL 與 MCP 指南](docs/agent-installation.md) 與 [整合指南](docs/decision-integration.md)。
 
 ## 虛擬顯示器
 
@@ -88,7 +92,7 @@ Use the path to this checkout. The `opencv` compatibility feature enables normal
 完整操作方式見 [繁體中文指南](docs/recognition-app-control.md)。Windows 範例提供指定視窗的截圖、找圖、點擊與文字輸入；標題或圖像符合多個目標時會回報錯誤。
 
 ```powershell
-cargo build --release --features opencv --example app_control
+cargo build --release -p rsgui-agent --features opencv --example app_control
 .\target\release\examples\app_control.exe list
 .\target\release\examples\app_control.exe capture "目標視窗標題" window.png
 .\target\release\examples\app_control.exe locate "目標視窗標題" button.png 0.95 5

@@ -6,7 +6,7 @@
 優化路線圖：[優化改善計畫](docs/optimization-plan.md)  
 驗證狀態：[驗證報告](docs/team/verification.md)
 
-本文件為 `rsgui-decision` 專案的唯一行為規格來源。第 1–6 節規範整體架構、安全不變量、`rsgui-decision-core` 決策契約、20 個 MCP 工具與 v2.0 規劃擴充；第 7–15 節保留並更新底層 `autogui` Rust 程式庫之 API 規格。
+本文件為 `rsgui-decision` 專案的唯一行為規格來源。第 1–6 節規範整體架構、安全不變量、`rsgui-decision-core` 決策契約、21 個 MCP 工具與 v2.0 規劃擴充；第 7–15 節保留並更新底層 `autogui` Rust 程式庫之 API 規格。
 
 ---
 
@@ -46,18 +46,17 @@
 
 ```text
 rsgui-decision/
-  Cargo.toml              // Workspace: root crate `autogui` + members ["runtime", "launcher", "decision"]
+  Cargo.toml              // Workspace: root crate `autogui` + members ["runtime", "launcher", "decision", "agent"]
   SPEC.md                 // 本規格書 (v2.0)
+  agent/                  // `rsgui-agent`：共用 MCP 協定、有界決策執行層、Session/Display/Window/Screensaver CLI
+    src/                  // mcp.rs, mcp_tools.rs, mcp_decision.rs, mcp_input.rs, mcp_som.rs, session.rs 等
+    examples/app_control.rs
   decision/               // `rsgui-decision-core`：有界決策核心、模式路由、脫敏、冷卻、Hook API
-  runtime/                // `autogui_runtime.dll`：C ABI 邊界與 MCP/CLI 執行期進入點
-  launcher/               // 輕量啟動器 `rsgui-decision.exe` / `autogui-control.exe`
+  runtime/                // `autogui_runtime.dll`：C ABI 邊界與呼叫 `rsgui-agent` 執行期進入點
+  launcher/               // 輕量啟動器 `rsgui-decision.exe` / `autogui-control.exe`（僅啟用 `rsgui-agent/mcp`）
   src/                    // `autogui` 原生程式庫：Win32 視窗、XCap 擷取、Enigo/SendInput、FFT 找圖
-  examples/
-    app_control.rs        // 原生 CLI 與 MCP 參考主控
-    support/              // mcp.rs, mcp_tools.rs, mcp_decision.rs, mcp_input.rs, session.rs 等
-                          // [v2.0 規劃] 抽離至獨立 Workspace 模組以消除重複編譯
   docs/
-    optimization-plan.md  // 優化改善計畫 (Phase 0–2)
+    optimization-plan.md  // 優化改善計畫 (Phase 0–3)
     decision-integration.md
     team/verification.md
   skills/autogui-control/ // Agent 操作 Skill 與 Decision MCP Runbook
@@ -129,9 +128,9 @@ flowchart TD
 
 ---
 
-## 4. MCP 工具完整規格（20 Tools）
+## 4. MCP 工具完整規格（21 Tools）
 
-MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**（保留 14 個 `autogui` 原生工具 + 新增 6 個 `decision_*` 工具）。工具定義檔位於 `examples/support/mcp_tools.json` 與 `examples/support/decision_tools.json`（發行包為 `docs/mcp-tools.json` 與 `docs/decision-tools.json`）。
+MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **21 個工具**（保留 14 個 `autogui` 原生工具 + 新增 7 個 `decision_*` 工具，Phase 3 加入 `decision_wait`）。工具定義檔位於 `examples/support/mcp_tools.json` 與 `examples/support/decision_tools.json`（發行包為 `docs/mcp-tools.json` 與 `docs/decision-tools.json`）。
 
 ### 4.1 保留之 14 個原生 `autogui` MCP 工具
 
@@ -143,7 +142,7 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
 | 受檢輸入 | `click_at`、`scroll`、`type_text`、`hotkey` | `click_at`/`scroll` 必須綁定最新 `capture_id` 且通過嚴格 32×32 像素區塊與游標讀回檢查；`type_text` 每批最多 32 Unicode 字元並檢查前景與取消。 |
 | 螢幕保護程式 | `screensaver` | 支援 `status`、`pause`（1–86400 秒，依連線租約於斷線時還原）、`resume`、`stop`。 |
 
-### 4.2 新增之 6 個決策 MCP 工具（Decision Tools）
+### 4.2 新增之 7 個決策 MCP 工具（Decision Tools）
 
 #### 1. `decision_status`
 - **輸入**：`{}`（嚴格拒絕未知欄位）。
@@ -194,13 +193,27 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
   3. **多候選與未決處理**：
      - 若有 2 個以上有效候選（含模板未唯一命中但具 $\ge 2$ 個具體後備候選），進入 `SlowEvaluate` 呼叫 Gemini Decision 1（`auto` 失敗時安全降級為 `observe`）。
      - 若模板匹配多處（`observe_ambiguous_template`）或無命中且後備不足 2 項（`observe_no_template_match`），不送遠端呼叫，直接回傳 `observe` 與新 `capture_id`。
+- **Phase 3 行為**：`wait.watch_region` 於送出任何輸入前即依基準幀邊界驗證（超界直接拒絕、不送輸入）；`changed` 為精確像素比較（小範圍 `watch_region` 變化亦可偵測）；決策路徑輸入不再於每批按鍵後插入隱藏的 25 ms 暫停。
+
+#### 7. `decision_wait`（Phase 3：被動等待工具）
+- **輸入**：`{target: string, display?: string, capture_id?: string, watch_region?: CaptureRect, mode?: "change_then_settle" /* 預設 */ | "settle", timeout_ms?: 50..=60000 /* 預設 20000 */, stable_ms?: 25..=5000 /* 預設 500 */, poll_ms?: 5..=500 /* 預設 100 */, return_image?: bool /* 預設 true */}`。
+- **行為**：
+  - **不送任何輸入、不喚起視窗**；於伺服器端阻塞，直到（`watch_region` 內）畫面先變化再穩定 `stable_ms`（`change_then_settle`），或僅穩定（`settle`），或逾時；每次輪詢檢查 MCP cancellation。
+  - 提供 `capture_id` 時以該截圖為基準幀（須為同 `target`、未過期，並消耗之）；省略時以呼叫當下的新幀為基準。
+  - 回傳 `outcome`（`changed` / `settled` / `timeout`）、`changed`、`elapsed_ms`、新單次 `capture_id` 與 PNG（`return_image: false` 時省略影像）；像素狀態不代表任務完成。
+  - 取代宿主 `schedule` 計時器與重複 `decision_observe` 輪詢。
+
+#### Phase 3：Agent Skill 指引（快速路徑）
+- `skills/autogui-control/SKILL.md` 首節為「Fast loop (default)」：每任務一次 `windows_list`（寬鬆標題如 `"Chrome"`，再核對回傳 `title` 是否為正確分頁）、每步一次 `decision_select`（`activate: true`、省略 `capture_id`、單一候選、最多 8 步 `follow_up`、中間步驟 `return_image: false`）、長任務送出後以 `decision_wait` 等待；`capture`/`click_at`/`click_image` 降為 Fallback。
+- 輸入或送出前必須確認目標分頁／視窗標題符合任務；Skill 要求 Gemini 4 Hydrogen Medium 以上（Low effort 須於任何桌面輸入前停止）。
+- 基準（舊版 agy，Flow 生成 1 張圖）：228.7 s、14 次 MCP 呼叫、2 次 15 s `schedule`。Phase 3 after: pending live agy run。
 
 ---
 
 ## 5. 實機游標穩定性與輸入衛生規格
 
 1. **游標抵達與點前檢查（Pointer Arrival & Readback）**：
-   - 依 `docs/optimization-plan.md` Phase 0 規劃，在 `send_pointer_at`（`examples/support/mcp_tools.rs`）執行 `move_cursor_and_wait` 後：
+   - 依 `docs/optimization-plan.md` Phase 0 規劃，在 `send_pointer_at`（`agent/src/mcp_tools.rs`）執行 `move_cursor_and_wait` 後：
      - 當 `allow_hover: true`（`decision_*` 預設）時，點前驗證僅執行低延遲 Win32 幾何與前景確認，避免截圖耗時期間產生實體游標漂移誤殺。
      - 當 `allow_hover: false`（嚴格模式）時，若 `post_move` 截圖期間出現非 fail-safe 角落之 `<= 1 px` 微幅偏移且目標 32×32 像素與視窗邊界皆無異動，允許執行單次微秒級座標重對齊後送出點擊；超過 `1 px` 或觸及 fail-safe 角落則嚴格拒絕並回報。
 2. **IME 輸入法組字保護（CJK / Bopomofo Hygiene）**：
@@ -213,7 +226,8 @@ MCP 伺服器透過 `stdio` 提供 JSON-RPC 2.0 介面，總計 **20 個工具**
 | 測試層級 | 必備命令與覆蓋範圍 | 通過門檻 |
 | :--- | :--- | :--- |
 | **Rust 單元與離線整合測試** | `cargo test --workspace --all-features --locked` 與 `--no-default-features`；`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`；`cargo fmt --all -- --check` | 100% 通過、Clippy 零警告；涵蓋 `FakeBackend`、32×32 保護區對比、游標漂移容差、機密脫敏、HTTP 401/403/429/Timeout 冷卻、單次憑證消耗與 `fast_path_*` 路由。 |
-| **MCP 協定與封裝測試** | `.\tests\mcp-protocol.ps1`、`.\tests\hooks.ps1`、`.\tests\local-install.ps1` | 驗證 Launcher 未載入 DLL 即完成 `initialize` / `tools/list`（20 個工具）、缺席 DLL 明確錯誤、Antigravity Hook 檢查、SHA-256 校驗與事務性升級／回滾。 |
+| **MCP 協定與封裝測試** | `.\tests\mcp-protocol.ps1`、`.\tests\hooks.ps1`、`.\tests\local-install.ps1` | 驗證 Launcher 未載入 DLL 即完成 `initialize` / `tools/list`（21 個工具）、缺席 DLL 明確錯誤、Antigravity Hook 檢查、SHA-256 校驗與事務性升級／回滾。 |
+| **效能測試（Phase 3）** | `cargo test --release -p rsgui-agent perf_ -- --ignored --nocapture` | 量測決策路徑輸入、等待與截圖延遲；結果附於 `docs/optimization-plan.md` Phase 3。 |
 | **實機端到端驗收（Live E2E）** | `live_app_control`（Windows Fixture）與實際 Web App（如 `flow.google.com`） | Fixture 通過游標精準抵達、點擊與 Unicode 輸入；`flow.google.com` 實測單目標 + 4 步 `follow_up`（`fast_path_single`）完成圖片生成且 `x1` 數量正確。 |
 
 ---

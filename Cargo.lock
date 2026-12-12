@@ -252,6 +252,7 @@ dependencies = [
 name = "autogui-launcher"
 version = "0.1.0"
 dependencies = [
+ "rsgui-agent",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -261,10 +262,7 @@ name = "autogui-runtime"
 version = "0.1.0"
 dependencies = [
  "autogui",
- "base64 0.22.1",
- "image",
- "rsgui-decision-core",
- "serde",
+ "rsgui-agent",
  "serde_json",
  "windows-sys 0.61.2",
 ]
@@ -2552,6 +2550,19 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rsgui-agent"
+version = "0.1.0"
+dependencies = [
+ "autogui",
+ "base64 0.22.1",
+ "image",
+ "rsgui-decision-core",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

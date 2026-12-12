@@ -41,8 +41,8 @@ foreach ($name in @('install-local.ps1','restore-local.ps1')) {
 foreach ($name in @('LICENSE','THIRD_PARTY_NOTICES.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $OutputDir
 }
-Copy-Item -LiteralPath (Join-Path $repo 'examples\support\decision_tools.json') -Destination (Join-Path $OutputDir 'docs\decision-tools.json')
-Copy-Item -LiteralPath (Join-Path $repo 'examples\support\mcp_tools.json') -Destination (Join-Path $OutputDir 'docs\mcp-tools.json')
+Copy-Item -LiteralPath (Join-Path $repo 'agent\src\decision_tools.json') -Destination (Join-Path $OutputDir 'docs\decision-tools.json')
+Copy-Item -LiteralPath (Join-Path $repo 'agent\src\mcp_tools.json') -Destination (Join-Path $OutputDir 'docs\mcp-tools.json')
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $OutputDir
 $files = @(Get-ChildItem -LiteralPath $OutputDir -Recurse -File | ForEach-Object {
     @{path=$_.FullName.Substring($OutputDir.Length + 1);sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash;bytes=$_.Length}

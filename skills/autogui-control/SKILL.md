@@ -5,9 +5,33 @@ description: Control Windows desktop apps with AutoGui MCP or its Rust CLI. Use 
 
 # AutoGui desktop control
 
+**Model guard:** Requires Gemini 4 Hydrogen Medium or higher (or an equivalent/stronger model). If you are running at Low effort, stop before any desktop input and ask the user to switch via /model (Effort ≥ medium).
+
 Prefer the installed `autogui` MCP server (`autogui-control.exe` or `rsgui-decision.exe` with `mcp`). If tools are unavailable, read `runtime.json` beside this file for the installed executable path; invoke it directly with argument arrays. The EXE and `autogui_runtime.dll` must stay together. Do not invent a path when this skill is copied manually.
 
-## Observe → target → act → verify
+## Fast loop (default)
+
+Every MCP call costs a full model turn. Use the fewest calls.
+
+1. `windows_list` **once per task** with a broad title (e.g. `"Chrome"`, not the page name: Chrome's title shows only the active tab). Pick the window whose returned `title` matches the task. Re-list only after an error.
+2. **Mandatory:** confirm the target tab/window title matches the task (e.g. contains `Flow`) before typing or submitting. If the wrong tab is active, switch tabs (`hotkey ctrl+<n>` / `ctrl+tab`) inside the same `decision_select` `follow_up`, before any `type_text`.
+3. Skip `session_status` unless a capture/cursor error occurs. Call `decision_status` at most once per session, and only before multi-candidate Gemini use.
+4. Take coordinates only from an image returned **in this task** (the first step of a task is one `decision_observe {ensure_foreground: true}` unless a fresh image is already in hand). Never reuse coordinates remembered from an earlier task, run or session: layouts shift and a stale click silently misses.
+5. Per step, make **one** `decision_select`: `activate: true`, `capture_id` omitted, 1 candidate (`fast_path_single`) when the target is known, `follow_up` chain of up to 8 inputs, `return_image: false` on intermediate steps, but `return_image: true` on the step that submits a long job so you can confirm it actually started.
+6. Never pass a `capture_id` older than the immediately previous call on a dynamic web page; omit it instead.
+7. After a submit you have confirmed, call `decision_wait` (with `watch_region` on the result area, `start_timeout_ms` ~8000, `timeout_ms` 30000–60000, `capture_id` from the submitting call). `outcome: "not_started"` means nothing changed: inspect, don't wait again. Never use host `schedule`/sleep timers or repeated `decision_observe` polling.
+8. Reuse the image/`capture_id` returned by `decision_wait`/`decision_select` for the next step. Do not add a separate observe.
+9. Verify the real result in the returned image. `settled`/`changed` is pixel state, not task success.
+
+| Error | Fix |
+|---|---|
+| `observed pixels/display changed; observe again` | Retry the same `decision_select` with `capture_id` omitted |
+| `target window lost foreground focus` | Retry with `activate: true` |
+| Wrong tab/window received input | Check the title first; switch tab via `follow_up` hotkey in the same call |
+
+## Fallback: observe → target → act → verify (raw `capture`/`click_at`/`click_image`)
+
+Use only when the decision tools cannot do the step.
 
 0. When nobody may be watching the screen (scheduled task, RDP, monitor-less PC) or a capture/cursor call fails, call `session_status` first. If `ready` is false, report its blocker codes and advice to the user instead of retrying; never try to unlock, reconnect or change session settings yourself.
 1. Call `windows_list`, using a title substring when possible. Resolve ambiguous windows with the user or current task context; do not choose the first match blindly.
@@ -24,7 +48,7 @@ Prefer the installed `autogui` MCP server (`autogui-control.exe` or `rsgui-decis
 - `displays_list {}`: active physical/IDD monitors, scoped display references, device names and global physical bounds. Re-list invalidates prior display references. Do not infer virtual-driver identity from an arbitrary friendly name.
 - `display_capture {display,region?}`: actual PNG pixels of this display. Region uses global desktop pixels and must fit inside it; max 16 megapixels. Re-enumerate after display geometry changes.
 - `window_to_display {target,display}`: restore, move and if necessary shrink this App into the display; returns previous/current geometry. App size constraints can leave partial changes on error; inspect before retrying.
-- `capture {target,display?}`: PNG image content, screen-region metadata and a single-use `capture_id` valid for 60 seconds; default primary monitor. Only the latest window capture can authorize pointer input. Other tool calls except `session_status`, `decision_status` and `decision_evaluate` invalidate it (`decision_observe`, `decision_act`, `decision_step` and `decision_select` replace or consume it).
+- `capture {target,display?}`: PNG image content, screen-region metadata and a single-use `capture_id` valid for 60 seconds; default primary monitor. Only the latest window capture can authorize pointer input. Other tool calls except `session_status`, `decision_status` and `decision_evaluate` invalidate it (`decision_observe`, `decision_act`, `decision_step`, `decision_select` and `decision_wait` replace or consume it).
 - `click_at {target,capture_id,x,y}`: one left click at the observed image pixel, where `(0,0)` is the PNG top-left. Rejects stale/wrong targets, expired proofs, points outside the capture, lost foreground, changed bounds/display/pixels or a moved cursor. Every attempt consumes the proof; capture again after input or failure.
 - `scroll {target,capture_id,x,y,clicks,horizontal?}`: wheel input at an observed image pixel with the same proof checks. Use nonzero `clicks` from -100 to 100; positive vertical is up, negative down. With `horizontal:true`, positive is right, negative left. Capture again to inspect the result.
 - `locate` / `click_image {target,template,display?,confidence?,exact?,timeout?,scale?}`: defaults primary, 0.95, 5 seconds, scale 1. Use either `exact:true` or confidence. MCP timeout ≤30 seconds; scale 0.1–4. Pass the selected display consistently; a display on the left/top can have negative desktop coordinates.
@@ -37,6 +61,7 @@ Prefer the installed `autogui` MCP server (`autogui-control.exe` or `rsgui-decis
 - `decision_act {decision_id,wait?}`: consume `decision_id`, recheck full observation, execute that one stored action, then locally poll raw frames (`wait`: `timeout_ms` 50–15000 default 1500, `stable_ms` 25–1000 default 100, `poll_ms` 5–100 default 25, optional `watch_region` `{left,top,width,height}`, `mode` `"settle"` default or `"change_then_settle"`) and return a fresh PNG + `capture_id` + `"changed"` flag. `outcome:"settled"` indicates pixel stability, not task completion.
 - `decision_step {request,wait?}`: evaluate one observation and, only when a candidate is chosen, perform that action + local stability wait + fresh capture in one MCP call using the same bounds and `RSGUI_DECISION_MODE` rules.
 - `decision_select {target,capture_id?,display?,activate?,activate_settle_ms?,goal,candidates,minimum_confidence?,follow_up?,return_image?,wait?}`: fast hybrid web/app selector combining optional auto-observe (`capture_id` omitted), activation + repaint settle (`activate:true`, `activate_settle_ms` 0–1000 default 150; omitted wait when already foreground; cannot combine with `capture_id`), deterministic local template (`selection_path: "fast_path_template"` via `rsautogui` in-memory `locate_all` unique match) or sole-candidate fast paths (`selection_path: "fast_path_single"`), Gemini Decision 1 multi-candidate escalation (with Set-of-Mark `RSGUI_DECISION_SOM` boxes by default), up to 8 validated `follow_up` (`type_text` with optional `clear_first: true` / `hotkey` / `click` / `scroll` / `click_template`, `delay_ms <= 500`) inputs, `wait` (`timeout_ms` up to 15000, `watch_region`, `mode: "settle" | "change_then_settle"`), and optional `return_image` (`true` default; `false` omits intermediate PNGs while issuing a fresh `capture_id`). Prefer `decision_select` or `decision_observe` + `decision_evaluate`/`decision_step` over raw `click_at`/`click_image` when Gemini Decision 1 is available.
+- `decision_wait {target,display?,capture_id?,watch_region?,mode?,timeout_ms?,stable_ms?,poll_ms?,return_image?}`: sends **no input** and never activates; blocks server-side until the window (or `watch_region`, image pixels) changes then settles (`mode: "change_then_settle"` default) or just settles (`"settle"`), or times out. `timeout_ms` 50–60000 default 20000, `stable_ms` 25–5000 default 500, `poll_ms` 5–500 default 100, `return_image` default true. With `capture_id`, that capture is the baseline; without it, a fresh frame is. Honors cancellation. Returns `outcome` (`changed`/`settled`/`timeout`), `changed`, `elapsed_ms`, a fresh `capture_id` and PNG. Replaces `schedule` timers and observe polling.
 
 ## Recovery and boundaries
 
@@ -48,4 +73,4 @@ Virtual monitors require a separately installed Windows IDD driver and an active
 
 All displays in one Windows session share cursor, keyboard and foreground focus. A virtual monitor does not provide an isolated input session or bypass the lock screen. UI Automation/OCR, arbitrary Win32 messages, shell execution and force-terminating apps are not provided. The native library uses Win32 window APIs, Enigo input, and checked virtual-desktop SendInput for explicit display clicks.
 
-See [Decision MCP & Gemini Decision 1 runbook](references/decision-mcp.md) for credential preflight, multi-candidate visual descriptions, and dynamic web overlays, and [CLI and installation reference](references/cli.md) for fallback commands. Do not change host approval policies to enable this tool.
+See [Decision MCP & Gemini Decision 1 runbook](references/decision-mcp.md) for the fast path, `decision_wait`, error fixes, credential preflight, multi-candidate visual descriptions, and dynamic web overlays, and [CLI and installation reference](references/cli.md) for fallback commands. Do not change host approval policies to enable this tool.

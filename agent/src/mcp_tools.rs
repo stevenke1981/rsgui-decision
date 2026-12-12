@@ -10,6 +10,9 @@ use autogui::{
 mod decision;
 #[path = "mcp_input.rs"]
 mod input;
+#[cfg(test)]
+#[path = "perf_tests.rs"]
+mod perf_tests;
 #[path = "mcp_som.rs"]
 mod som;
 use base64::Engine;
@@ -109,12 +112,9 @@ fn encode_decision_png_base64_marked(
             &frame.pixels,
         )
         .ok_or(Error::InvalidArgument("invalid frame"))?;
-        let mut resized = image::imageops::resize(
-            &src,
-            target_w,
-            target_h,
-            image::imageops::FilterType::Triangle,
-        );
+        // Area-averaging thumbnail: same output dimensions as the former Triangle resize and an
+        // anti-aliased result, ~4x faster on 1080p/4K frames (see perf_tests).
+        let mut resized = image::imageops::thumbnail(&src, target_w, target_h);
         if !markers.is_empty() {
             som::draw_markers(
                 resized.as_mut(),
@@ -228,9 +228,108 @@ pub(super) fn locate_unique_centers(
         .collect())
 }
 
+/// Legacy per-action pause kept for standalone `type_text`/`hotkey`/`click_image` input.
+const STANDALONE_INPUT_PAUSE: Duration = Duration::from_millis(25);
+const MAX_INPUT_PAUSE_MS: u64 = 200;
+
+/// Parses `RSGUI_INPUT_PAUSE_MS` (0..=200). Missing, blank, or invalid values use 0 ms.
+fn parse_input_pause_ms(raw: Option<&str>) -> Option<u64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|ms| *ms <= MAX_INPUT_PAUSE_MS)
+}
+
+/// Pause applied after each low-level input on decision-path and capture-bound actions
+/// (`click_at`, `scroll`, `*_decision`, `*_passive`, follow-up pointer input). Those paths
+/// re-verify pixels/geometry before input and their callers observe the result through a
+/// bounded settle/wait loop, so the hidden AutoGui sleep only adds latency. Fail-safe corner
+/// checks still run before and after every input regardless of the pause.
+pub(crate) fn fast_input_pause() -> Duration {
+    static PAUSE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *PAUSE.get_or_init(|| {
+        let raw = std::env::var("RSGUI_INPUT_PAUSE_MS").ok();
+        let ms = parse_input_pause_ms(raw.as_deref());
+        if raw.as_deref().is_some_and(|r| !r.trim().is_empty()) && ms.is_none() {
+            eprintln!("RSGUI_INPUT_PAUSE_MS must be 0..={MAX_INPUT_PAUSE_MS}; using 0");
+        }
+        Duration::from_millis(ms.unwrap_or(0))
+    })
+}
+
+/// Temporarily overrides `AutoGui::settings().pause`, restoring it on drop (including early
+/// returns and panics). `None` leaves the configured pause untouched.
+pub(crate) struct InputPause<'a> {
+    gui: &'a mut AutoGui,
+    saved: Duration,
+}
+
+impl<'a> InputPause<'a> {
+    pub(crate) fn new(gui: &'a mut AutoGui, pause: Option<Duration>) -> Self {
+        let saved = gui.settings().pause;
+        if let Some(pause) = pause {
+            gui.settings_mut().pause = pause;
+        }
+        Self { gui, saved }
+    }
+
+    /// Decision-path/capture-bound scope using [`fast_input_pause`].
+    pub(crate) fn fast(gui: &'a mut AutoGui) -> Self {
+        Self::new(gui, Some(fast_input_pause()))
+    }
+
+    pub(crate) fn gui(&mut self) -> &mut AutoGui {
+        self.gui
+    }
+}
+
+impl Drop for InputPause<'_> {
+    fn drop(&mut self) {
+        self.gui.settings_mut().pause = self.saved;
+    }
+}
+
+/// Sends `text` in bounded 32-character batches. `before_chunk` runs before every batch
+/// (cancellation and foreground checks); `pause` overrides the per-batch AutoGui pause.
+/// The emitted keystroke sequence is identical for every pause value.
+pub(crate) fn type_text_batches(
+    gui: &mut AutoGui,
+    text: &str,
+    pause: Option<Duration>,
+    mut before_chunk: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut scope = InputPause::new(gui, pause);
+    type_chunks(text, |chunk| {
+        before_chunk()?;
+        scope.gui().write(chunk, Duration::ZERO)
+    })
+}
+
+/// Pause override for a native tool: decision-internal (`*_passive`, `*_decision`) and
+/// capture-bound pointer tools use [`fast_input_pause`]; standalone tools keep the session pause.
+fn tool_input_pause(name: &str) -> Option<Duration> {
+    matches!(
+        name,
+        "type_text_passive"
+            | "hotkey_passive"
+            | "click_at"
+            | "scroll"
+            | "click_at_decision"
+            | "scroll_decision"
+    )
+    .then(fast_input_pause)
+}
+
 pub(super) const DEFAULT_ACTIVATE_SETTLE_MS: u64 = 150;
 pub(super) const MAX_ACTIVATE_SETTLE_MS: u64 = 1000;
 const ACTIVATE_SETTLE_POLL_MS: u64 = 20;
+/// Minimum dwell after restoring a minimized window before settle polling starts.
+const MINIMIZED_RESTORE_DWELL_MS: u64 = 250;
+/// Settle cap used when restoring a minimized window (restore animation + repaint).
+const MINIMIZED_RESTORE_SETTLE_CAP_MS: u64 = 600;
 
 /// Returns true only in strict pointer mode (`!allow_hover`) when readback after `post_move`
 /// drifted by at most 1 px (Chebyshev) and neither the target nor the observed point is an
@@ -307,10 +406,13 @@ pub(super) fn send_pointer_at(
             }
         }
     }
+    // The verified click/scroll must not pay the session's trailing pause either; AutoGui still
+    // runs its fail-safe check before and after the input.
+    let mut scope = InputPause::fast(gui);
     match scroll {
-        Some((clicks, true)) => gui.hscroll(clicks)?,
-        Some((clicks, false)) => gui.scroll(clicks)?,
-        None => gui.click()?,
+        Some((clicks, true)) => scope.gui().hscroll(clicks)?,
+        Some((clicks, false)) => scope.gui().scroll(clicks)?,
+        None => scope.gui().click()?,
     }
     Ok(())
 }
@@ -454,7 +556,7 @@ struct Saver {
 }
 
 #[derive(Default)]
-pub(crate) struct Session {
+pub struct Session {
     gui: Option<AutoGui>,
     targets: HashMap<String, Window>,
     generation: u64,
@@ -524,7 +626,7 @@ impl Session {
         }
         if self.gui.is_none() {
             let mut gui = AutoGui::new()?;
-            gui.settings_mut().pause = Duration::from_millis(25);
+            gui.settings_mut().pause = STANDALONE_INPUT_PAUSE;
             self.gui = Some(gui);
         }
         self.gui
@@ -556,10 +658,26 @@ impl Session {
         let display = display_key.map(|key| self.display(key)).transpose()?;
         let window = self.target(target)?;
         check()?;
-        let was_foreground = window.is_active()? && !window.is_minimized()?;
+        let was_minimized = window.is_minimized()?;
+        let was_foreground = window.is_active()? && !was_minimized;
         let need_settle = activate && !was_foreground;
+        let restoring = need_settle && was_minimized;
         if need_settle {
             window.activate()?;
+        }
+        if restoring {
+            // A restored window can present identical stale frames before the app repaints,
+            // which would satisfy the two-frame settle check too early and make the next
+            // pointer patch check fail. Dwell briefly (cancellable) before polling.
+            let start = Instant::now();
+            let dwell = Duration::from_millis(MINIMIZED_RESTORE_DWELL_MS);
+            while start.elapsed() < dwell {
+                check()?;
+                std::thread::sleep(
+                    Duration::from_millis(ACTIVATE_SETTLE_POLL_MS)
+                        .min(dwell.saturating_sub(start.elapsed())),
+                );
+            }
         }
         active(&window)?;
         check()?;
@@ -581,7 +699,9 @@ impl Session {
             check()?;
             Ok((bounds, region, frame, bounds_after))
         };
-        let settle_cap = if need_settle {
+        let settle_cap = if restoring {
+            Duration::from_millis(activate_settle_ms.max(MINIMIZED_RESTORE_SETTLE_CAP_MS))
+        } else if need_settle {
             Duration::from_millis(activate_settle_ms)
         } else {
             Duration::ZERO
@@ -626,7 +746,7 @@ impl Session {
         });
         Ok(output)
     }
-    pub(crate) fn call(
+    pub fn call(
         &mut self,
         name: &str,
         args: Value,
@@ -690,7 +810,10 @@ impl Session {
                     ));
                 }
                 check()?;
-                let frame = self.gui()?.screenshot_display_region(&display, region)?;
+                // Read-only capture: the trailing input pause buys nothing here.
+                let frame = PauseGuard::zero(self.gui()?)
+                    .gui()
+                    .screenshot_display_region(&display, region)?;
                 check()?;
                 png(
                     &frame,
@@ -886,26 +1009,34 @@ impl Session {
                 check()?;
                 window.activate()?;
                 let gui = self.gui()?;
-                let (found, bounds) = locate_target(
-                    gui,
-                    &window,
-                    &needle,
-                    confidence,
-                    Duration::from_secs_f64(timeout),
-                    display.as_ref(),
-                    check,
-                )?;
+                // Captures and matching are read-only: run the polling loop and the fresh
+                // pre-click re-match without the per-read input pause (was 2x25 ms per poll).
+                let (found, bounds) = {
+                    let mut reads = PauseGuard::zero(gui);
+                    let located = locate_target(
+                        reads.gui(),
+                        &window,
+                        &needle,
+                        confidence,
+                        Duration::from_secs_f64(timeout),
+                        display.as_ref(),
+                        check,
+                    )?;
+                    if name == "click_image" {
+                        let frame = capture_region(reads.gui(), display.as_ref(), located.0)?;
+                        reads.gui().locate(
+                            &needle,
+                            &frame,
+                            &LocateOptions {
+                                confidence,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    located
+                };
                 let point = autogui::center(found);
                 if name == "click_image" {
-                    let frame = capture_region(gui, display.as_ref(), found)?;
-                    gui.locate(
-                        &needle,
-                        &frame,
-                        &LocateOptions {
-                            confidence,
-                            ..Default::default()
-                        },
-                    )?;
                     check()?;
                     active(&window)?;
                     if window.box_rect()? != bounds {
@@ -937,10 +1068,9 @@ impl Session {
                 if name == "type_text" {
                     window.activate()?;
                 }
-                type_chunks(&a.text, |chunk| {
+                type_text_batches(self.gui()?, &a.text, tool_input_pause(name), || {
                     check()?;
-                    active(&window)?;
-                    self.gui()?.write(chunk, Duration::ZERO)
+                    active(&window)
                 })?;
                 Ok(text(
                     json!({"characters_sent":count,"note":"input sent; capture/inspect the app to confirm its result"}),
@@ -956,7 +1086,8 @@ impl Session {
                 }
                 active(&window)?;
                 check()?;
-                self.gui()?
+                InputPause::new(self.gui()?, tool_input_pause(name))
+                    .gui()
                     .hotkey(&a.keys.iter().map(String::as_str).collect::<Vec<_>>())?;
                 Ok(text(json!({"keys_sent":a.keys})))
             }
@@ -1473,6 +1604,179 @@ mod tests {
             || Ok((bounds, bounds, frame_a.clone(), Rect::new(5, 5, 100, 80))),
         );
         assert!(matches!(moved, Err(Error::InvalidArgument(_))));
+    }
+
+    fn paused_fake(pos: Point) -> (AutoGui, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut fake = FakeBackend::new(200, 200);
+        fake.pos = pos;
+        let events = fake.shared_events();
+        let mut gui = AutoGui::with_fake(fake);
+        gui.settings_mut().pause = STANDALONE_INPUT_PAUSE;
+        (gui, events)
+    }
+
+    #[test]
+    fn input_pause_knob_parsing_and_tool_scoping() {
+        assert_eq!(parse_input_pause_ms(None), None);
+        assert_eq!(parse_input_pause_ms(Some("  ")), None);
+        assert_eq!(parse_input_pause_ms(Some("0")), Some(0));
+        assert_eq!(parse_input_pause_ms(Some(" 25 ")), Some(25));
+        assert_eq!(parse_input_pause_ms(Some("200")), Some(200));
+        for bad in ["201", "-1", "abc", "1.5"] {
+            assert_eq!(parse_input_pause_ms(Some(bad)), None, "{bad}");
+        }
+        assert!(fast_input_pause() <= Duration::from_millis(MAX_INPUT_PAUSE_MS));
+        for fast in [
+            "type_text_passive",
+            "hotkey_passive",
+            "click_at",
+            "scroll",
+            "click_at_decision",
+            "scroll_decision",
+        ] {
+            assert_eq!(tool_input_pause(fast), Some(fast_input_pause()), "{fast}");
+        }
+        for standalone in ["type_text", "hotkey", "click_image"] {
+            assert_eq!(tool_input_pause(standalone), None, "{standalone}");
+        }
+    }
+
+    #[test]
+    fn fast_pause_keeps_identical_keystrokes_restores_pause_and_failsafe() {
+        let text: String = "ab\tc\nd中🙂".chars().cycle().take(100).collect();
+        let (mut slow, slow_events) = paused_fake(Point::new(50, 50));
+        let mut slow_checks = 0;
+        let started = Instant::now();
+        type_text_batches(&mut slow, &text, None, || {
+            slow_checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        // 4 batches pay the 25 ms session pause each on the standalone path.
+        assert!(started.elapsed() >= Duration::from_millis(100));
+
+        let (mut fast, fast_events) = paused_fake(Point::new(50, 50));
+        let mut fast_checks = 0;
+        let started = Instant::now();
+        type_text_batches(&mut fast, &text, Some(Duration::ZERO), || {
+            fast_checks += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(fast.settings().pause, STANDALONE_INPUT_PAUSE);
+        assert_eq!(slow_checks, fast_checks);
+        assert_eq!(slow_checks, text.chars().count().div_ceil(32));
+        let slow_log = slow_events.lock().unwrap().clone();
+        assert!(!slow_log.is_empty());
+        assert_eq!(slow_log, *fast_events.lock().unwrap());
+
+        // Hotkeys under a zero-pause scope emit the same sequence and restore the pause.
+        let (mut gui, events) = paused_fake(Point::new(50, 50));
+        InputPause::new(&mut gui, Some(Duration::ZERO))
+            .gui()
+            .hotkey(&["ctrl", "a"])
+            .unwrap();
+        assert_eq!(gui.settings().pause, STANDALONE_INPUT_PAUSE);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["ctrl down", "a down", "a up", "ctrl up"]
+        );
+
+        // Fail-safe corners still abort zero-pause input before any keystroke.
+        let (mut cornered, corner_events) = paused_fake(Point::new(0, 0));
+        assert!(matches!(
+            type_text_batches(&mut cornered, "hello", Some(Duration::ZERO), || Ok(())),
+            Err(Error::FailSafe(_))
+        ));
+        assert!(corner_events.lock().unwrap().is_empty());
+        assert_eq!(cornered.settings().pause, STANDALONE_INPUT_PAUSE);
+
+        // Foreground/cancel checks still stop between batches.
+        let (mut gui, events) = paused_fake(Point::new(50, 50));
+        let mut calls = 0;
+        assert!(
+            type_text_batches(&mut gui, &"x".repeat(100), Some(Duration::ZERO), || {
+                calls += 1;
+                if calls == 2 {
+                    Err(Error::PermissionDenied("focus lost"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn send_pointer_at_click_skips_session_pause_but_keeps_sequence() {
+        let (mut gui, events) = paused_fake(Point::new(10, 10));
+        let started = Instant::now();
+        send_pointer_at(
+            &mut gui,
+            None,
+            Point::new(50, 50),
+            None,
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+        if fast_input_pause().is_zero() {
+            assert!(started.elapsed() < STANDALONE_INPUT_PAUSE);
+        }
+        assert_eq!(gui.settings().pause, STANDALONE_INPUT_PAUSE);
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["move 50,50", "button Left down", "button Left up"]
+        );
+
+        let (mut gui, events) = paused_fake(Point::new(10, 10));
+        send_pointer_at(
+            &mut gui,
+            None,
+            Point::new(60, 40),
+            Some((-3, false)),
+            false,
+            |_| Ok(()),
+            |_| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(gui.settings().pause, STANDALONE_INPUT_PAUSE);
+        assert_eq!(*events.lock().unwrap(), ["move 60,40", "scroll dy=-3 dx=0"]);
+
+        // A fail-safe corner reached during post_move blocks the click.
+        let (mut gui, events) = paused_fake(Point::new(10, 10));
+        let corner = gui.settings().failsafe_points[0];
+        assert!(
+            send_pointer_at(
+                &mut gui,
+                None,
+                Point::new(50, 50),
+                None,
+                true,
+                |_| Ok(()),
+                move |g| {
+                    g.settings_mut().failsafe = false;
+                    g.move_to_xy(corner.x, corner.y)?;
+                    g.settings_mut().failsafe = true;
+                    Ok(())
+                },
+                &|| Ok(()),
+            )
+            .is_err()
+        );
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("button"))
+        );
+        assert_eq!(gui.settings().pause, STANDALONE_INPUT_PAUSE);
     }
 
     #[test]

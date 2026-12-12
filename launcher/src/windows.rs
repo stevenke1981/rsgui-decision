@@ -104,7 +104,7 @@ unsafe extern "C" fn reply(context: *mut c_void, bytes: *const u8, len: usize) {
     context.overflow = None;
     context.output = Some(unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec());
 }
-impl super::mcp::Handler for LazyEngine {
+impl rsgui_agent::mcp::Handler for LazyEngine {
     fn call(
         &mut self,
         name: &str,

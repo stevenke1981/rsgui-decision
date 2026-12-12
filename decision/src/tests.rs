@@ -89,13 +89,25 @@ fn mock(
         // A timeout or cancellation can close the socket before this bounded fixture responds.
         let _ = socket.write_all(response.as_bytes());
     });
-    let engine =
-        Engine::configured(mode, KEY.to_owned(), Duration::from_millis(100), &endpoint).unwrap();
+    // Only deliberately delayed responses use the minimum deadline; a loaded parallel
+    // test run must not turn a prompt loopback answer into a spurious GEMINI_TIMEOUT.
+    let deadline = if delay.is_zero() {
+        RELAXED_DEADLINE
+    } else {
+        TIMEOUT_DEADLINE
+    };
+    let engine = Engine::configured(mode, KEY.to_owned(), deadline, &endpoint).unwrap();
     (engine, receive, handle)
 }
 
+/// Deadline for fixtures that must time out (paired with a 250 ms stall).
+const TIMEOUT_DEADLINE: Duration = Duration::from_millis(100);
+/// Deadline for fixtures that answer promptly; generous so CI load cannot flake them.
+const RELAXED_DEADLINE: Duration = Duration::from_secs(5);
+
 fn mock_raw(
     mode: Mode,
+    deadline: Duration,
     write_response: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
 ) -> (Engine, Receiver<String>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -110,8 +122,7 @@ fn mock_raw(
         send.send(request).unwrap();
         write_response(&mut socket);
     });
-    let engine =
-        Engine::configured(mode, KEY.to_owned(), Duration::from_millis(100), &endpoint).unwrap();
+    let engine = Engine::configured(mode, KEY.to_owned(), deadline, &endpoint).unwrap();
     (engine, receive, handle)
 }
 
@@ -822,7 +833,7 @@ fn unavailable_transport_and_absent_keys_have_safe_auto_fallback() {
 
 #[test]
 fn oversized_and_stalled_responses_enforce_bounds_and_cooldown() {
-    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, |socket| {
+    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, RELAXED_DEADLINE, |socket| {
         let _ = socket.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n",
         );
@@ -834,7 +845,7 @@ fn oversized_and_stalled_responses_enforce_bounds_and_cooldown() {
     receive.recv_timeout(Duration::from_secs(3)).unwrap();
     handle.join().unwrap();
 
-    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, |socket| {
+    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, RELAXED_DEADLINE, |socket| {
         let _ = socket.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
         );
@@ -857,7 +868,7 @@ fn oversized_and_stalled_responses_enforce_bounds_and_cooldown() {
     receive.recv_timeout(Duration::from_secs(3)).unwrap();
     handle.join().unwrap();
 
-    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, |socket| {
+    let (mut engine, receive, handle) = mock_raw(Mode::Gemini, TIMEOUT_DEADLINE, |socket| {
         let _ = socket.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{",
         );
@@ -1277,4 +1288,31 @@ fn discovery_detects_sidecar_cli_and_probe_flag() {
     let runtime_engine = Engine::from_env_runtime().unwrap();
     assert!(!runtime_engine.discovery().sidecar_healthy);
     assert!(!runtime_engine.discovery().gemini_core_cli);
+}
+
+#[test]
+fn cancellation_interrupts_a_stalled_provider_request_without_cooldown() {
+    let (release, released) = mpsc::channel::<()>();
+    let (mut engine, receive, handle) = mock_raw(Mode::Auto, RELAXED_DEADLINE, move |_socket| {
+        // Never answer; hold the connection open until the test finishes.
+        let _ = released.recv_timeout(Duration::from_secs(5));
+    });
+    let started = Instant::now();
+    let result = engine.evaluate(&input(), None, &|| {
+        if started.elapsed() >= Duration::from_millis(50) {
+            Err(std::io::Error::other("cancel"))
+        } else {
+            Ok(())
+        }
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(result.unwrap_err(), Error::Cancelled);
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "cancellation took {elapsed:?}"
+    );
+    assert!(engine.provider.as_ref().unwrap().cooldown.is_none());
+    receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    let _ = release.send(());
+    handle.join().unwrap();
 }

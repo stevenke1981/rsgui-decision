@@ -79,8 +79,8 @@ foreach ($targetExe in $Executable) {
         Initialize $client
         $list=Request $client 'tools/list' @{}
         $toolNames=@($list.result.tools.name)
-        Assert ($list.result.tools.Count -eq 20 -and @($toolNames | Sort-Object -Unique).Count -eq 20) "Wrong tool count for $exePath"
-        foreach ($expectedDecision in @('decision_observe','decision_evaluate','decision_act','decision_step','decision_select','decision_status')) {
+        Assert ($list.result.tools.Count -eq 21 -and @($toolNames | Sort-Object -Unique).Count -eq 21) "Wrong tool count for $exePath"
+        foreach ($expectedDecision in @('decision_observe','decision_evaluate','decision_act','decision_step','decision_select','decision_status','decision_wait')) {
             Assert ($toolNames -contains $expectedDecision) "Missing tool $expectedDecision in $exePath"
         }
         Assert (-not (Loaded $client)) 'DLL loaded just to initialize/list tools'
@@ -124,6 +124,20 @@ foreach ($targetExe in $Executable) {
         Assert $selectBadReturn.isError 'decision_select accepted non-boolean return_image'
         $selectSchema=$list.result.tools | Where-Object { $_.name -eq 'decision_select' } | Select-Object -First 1
         Assert ($selectSchema.inputSchema.properties.follow_up.maxItems -eq 8 -and $selectSchema.inputSchema.properties.return_image.default -eq $true) 'Unexpected decision_select schema limits'
+        $waitBadField=Tool $client decision_wait @{target='never-existed';extra=$true}
+        Assert $waitBadField.isError 'decision_wait accepted unknown field'
+        $waitBadTimeout=Tool $client decision_wait @{target='never-existed';timeout_ms=60001}
+        Assert $waitBadTimeout.isError 'decision_wait accepted timeout_ms above 60000'
+        $waitNoCapture=Tool $client decision_wait @{target='never-existed';capture_id='never-existed'}
+        Assert ($waitNoCapture.isError -and $waitNoCapture.content[0].text -match 'capture|observe') "decision_wait error unclear: $($waitNoCapture.content[0].text)"
+        $waitSettleStart=Tool $client decision_wait @{target='never-existed';mode='settle';start_timeout_ms=1000}
+        Assert $waitSettleStart.isError 'decision_wait accepted start_timeout_ms with mode settle'
+        $waitStartAbove=Tool $client decision_wait @{target='never-existed';timeout_ms=5000;start_timeout_ms=5001}
+        Assert $waitStartAbove.isError 'decision_wait accepted start_timeout_ms above timeout_ms'
+        $waitMissingTarget=Tool $client decision_wait @{target='never-existed';timeout_ms=100;stable_ms=25;poll_ms=5}
+        Assert ($waitMissingTarget.isError -and $waitMissingTarget.content[0].text -match 'target') "decision_wait error unclear: $($waitMissingTarget.content[0].text)"
+        $waitSchema=$list.result.tools | Where-Object { $_.name -eq 'decision_wait' } | Select-Object -First 1
+        Assert ($waitSchema.inputSchema.properties.timeout_ms.maximum -eq 60000 -and $waitSchema.inputSchema.properties.mode.default -eq 'change_then_settle' -and $waitSchema.inputSchema.properties.start_timeout_ms.minimum -eq 50 -and $waitSchema.annotations.readOnlyHint -eq $true) 'Unexpected decision_wait schema'
         $selectMissingTarget=Tool $client decision_select @{target='never-existed';goal='test';candidates=@($candidate)}
         Assert ($selectMissingTarget.isError -and $selectMissingTarget.content[0].text -match 'target') "decision_select error unclear: $($selectMissingTarget.content[0].text)"
         $status=Tool $client screensaver @{action='status'}
@@ -167,7 +181,7 @@ foreach ($targetExe in $Executable) {
         Copy-Item -LiteralPath $exePath -Destination $separated
         $client=StartMcp $separated
         Initialize $client
-        Assert ((Request $client 'tools/list' @{}).result.tools.Count -eq 20) 'Tool listing requires DLL'
+        Assert ((Request $client 'tools/list' @{}).result.tools.Count -eq 21) 'Tool listing requires DLL'
         foreach ($call in @(@{Name='screensaver';Args=@{action='status'}},@{Name='decision_status';Args=@{}})) {
             $missing=Tool $client $call.Name $call.Args
             Assert ($missing.isError -and $missing.content[0].text -match 'autogui_runtime\.dll') "Missing DLL failure unclear for $($call.Name)"

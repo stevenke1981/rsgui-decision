@@ -1,6 +1,5 @@
 //! Versioned C boundary: no Rust allocator or unwinding crosses the DLL boundary.
-#[path = "../../examples/app_control.rs"]
-mod app;
+use rsgui_agent as app;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::ffi::c_void;
